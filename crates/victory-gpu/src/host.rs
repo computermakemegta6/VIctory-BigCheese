@@ -1495,18 +1495,14 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// ([`shared_prelude`]), and its closed list.
 type ListPrelude = (Option<Mutex<(ID3D12CommandAllocator, u64)>>, ID3D12GraphicsCommandList);
 
-/// Whether host lists' indirect-work budgets in memory the CPU maps share
-/// buffers (on by default; `VICTORY_BUDGET_PACK=0` turns it off; from the memory
-/// stack's "budget pack"). A budget is 256 bytes; each list made a buffer
-/// of its own for it, and a buffer takes 64 KiB. With the switch a budget is
-/// a 256-byte slot of a 64 KiB buffer of [`BUDGET_SLABS`], given back behind
-/// the submissions running when its list goes ([`retire`]). The card's copy
-/// of the budget ([`card_budget`]) stays a buffer of its own: lists change
-/// its state with barriers.
-fn budget_pack() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_PACK").is_none_or(|v| v != "0"))
-}
+// Host lists' indirect-work budgets in memory the CPU maps share buffers
+// (the memory stack's "budget pack"; it was `VICTORY_BUDGET_PACK`, on by
+// default and in every launcher). A budget is 256 bytes; each list used to
+// make a buffer of its own for it, and a buffer takes 64 KiB. A budget is a
+// 256-byte slot of a 64 KiB buffer of `BUDGET_SLABS`, given back behind the
+// submissions running when its list goes (`retire`). The card's copy of the
+// budget (`card_budget`) stays a buffer of its own: lists change its state
+// with barriers.
 
 const BUDGET_SLOT: u64 = 256;
 const BUDGET_SLAB: u64 = 64 << 10;
@@ -1516,15 +1512,15 @@ const BUDGET_SLAB: u64 = 64 << 10;
 static BUDGET_SLABS: Mutex<(Vec<(ID3D12Resource, usize, u64)>, Vec<(usize, u64)>)> =
     Mutex::new((Vec::new(), Vec::new()));
 
-/// A host list's indirect-work budget in memory the CPU maps: a buffer of
-/// its own (`slab` none, `offset` 0) or a slot of a shared one.
+/// A host list's indirect-work budget in memory the CPU maps: a slot of a
+/// shared buffer.
 struct Budget {
     buffer: ID3D12Resource,
     offset: u64,
     /// Its first byte, mapped.
     data: usize,
     gpu: u64,
-    slab: Option<usize>,
+    slab: usize,
 }
 
 /// Gives a slot back when dropped ([`retire`] drops it once the
@@ -1539,20 +1535,12 @@ impl Drop for BudgetFree {
 
 impl Drop for Budget {
     fn drop(&mut self) {
-        if let Some(slab) = self.slab {
-            retire(BudgetFree(slab, self.offset));
-        }
+        retire(BudgetFree(self.slab, self.offset));
     }
 }
 
 impl Budget {
     fn new() -> Option<Budget> {
-        if !budget_pack() {
-            let (buffer, data) = host()?.shared_buffer(BUDGET_SLOT)?;
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            return Some(Budget { buffer, offset: 0, data: data as usize, gpu, slab: None });
-        }
         let mut slabs = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
         if slabs.1.is_empty() {
             let (buffer, data) = host()?.shared_buffer(BUDGET_SLAB)?;
@@ -1573,7 +1561,7 @@ impl Budget {
         // SAFETY: the slot's 256 mapped bytes, ours alone now (its last
         // list's submissions ran).
         unsafe { std::ptr::write_bytes(data as *mut u8, 0, BUDGET_SLOT as usize) };
-        Some(Budget { buffer, offset, data, gpu, slab: Some(slab) })
+        Some(Budget { buffer, offset, data, gpu, slab })
     }
 }
 
@@ -2798,20 +2786,6 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
     }
 }
 
-/// Whether the pieces hashed again after ranges were sent up to a copy in
-/// the card's memory are hashed in runs of pieces that touch, each piece
-/// once (`VICTORY_CARD_REHASH_RUNS=1`; off by default), and not in a pass
-/// per range sent up.
-///
-/// These passes are ours, they run on the card before every submission's
-/// lists: a pass takes the time of one piece however few its pieces are.
-/// Run 102 sent up 514 ranges a frame: 514 such passes. The same pieces are hashed either way;
-/// a piece hashed when it need not be, or not hashed when it should, costs
-/// a fetch that finds nothing and loses no shader write.
-fn rehash_runs() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
-}
 
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
@@ -4530,28 +4504,19 @@ fn submit_phases_line(frames: f64) {
     }
 }
 
-/// Whether a title buffer copy that continues the one recorded before it
-/// in its list becomes one step with it (`VICTORY_JOIN_COPIES=1`; off by
-/// default).
-///
-/// Each copy is done at submission through the kernel, which reports a
-/// page that is not there instead of faulting (`copy_mapped`), tells the
-/// write watch and the guards, and ends the refreshes gathered so far: a
-/// call into the kernel for some 480 bytes, 14,042 times a frame in run 86
-/// (6.8 MB; "moves 19 ms" with the refreshes' own reads). How many of them
-/// continue the one before is counted either way and said on its own line
-/// with the frame rate; the switch is worth that many kernel calls.
-///
-/// Joined, the same bytes move: [`continues`] joins only copies whose
-/// ranges, taken together, do not overlap, and nothing is recorded between
-/// two steps that follow each other. What differs: a page that is not
-/// mapped now fails the joined copy as a whole (it then goes page by page,
-/// zeros for what cannot be read, as a single copy does), where before
-/// only the copy that held it did.
-fn join_copies() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_COPIES").is_some_and(|v| v == "1"))
-}
+// A title buffer copy that continues the one recorded before it in its list
+// becomes one step with it (`HostList::defer_copy`; it was
+// `VICTORY_JOIN_COPIES=1`, set by every launcher, and is the only path now).
+//
+// Each copy is done at submission through the kernel, which reports a
+// page that is not there instead of faulting (`copy_mapped`), tells the
+// write watch and the guards, and ends the refreshes gathered so far: a
+// call into the kernel for some 480 bytes, 14,042 times a frame in run 86
+// (6.8 MB; "moves 19 ms" with the refreshes' own reads). Joined, the same
+// bytes move: `continues` joins only copies whose ranges, taken together,
+// do not overlap, and nothing is recorded between two steps that follow
+// each other. A page that is not mapped fails the joined copy as a whole
+// (it then goes page by page, zeros for what cannot be read).
 
 /// Since the last frame-rate line: title buffer copies recorded, and those
 /// that continue the one before ([`join_copies`]).
@@ -4727,53 +4692,19 @@ fn read_backs(list: &HostList) {
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
-    if crate::shadow::wide_back() {
-        // Every range first (the pieces that differ, found on several
-        // threads), then the merges, in order, as below.
-        let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-        for (shadow, declared) in back {
-            if shadow.carded() {
-                continue;
-            }
-            let mut sorted = declared.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
-            work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
-        }
-        #[cfg(feature = "diagnostics")]
-        let scanning = std::time::Instant::now();
-        let found = crate::shadow::find_all(&work);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
-        for ((shadow, from, to), found) in work.iter().zip(found) {
-            let written = shadow.copy_back_with(*from, to - from, Some(found));
-            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::compared(*from, to - from, written);
-        }
-        for (shadow, declared) in back {
-            shadow.copy_back_done(declared);
-        }
-        return;
-    }
+    // Every range first (the pieces that differ, found on several threads,
+    // `crate::shadow::find_all`), then the merges, in order. Each byte is
+    // compared once: the world declares dozens of views of its 174 MB heap
+    // that overlap almost entirely, and comparing every one whole was
+    // gigabytes a frame (0.3-0.5 s) for the few MB shaders wrote. Only
+    // ranges that overlap or touch are joined: what lies between two was
+    // not given to shaders (the snapshot does not hold it). Copies in the
+    // card's memory were done before (`Host::card_back`).
+    let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
         if shadow.carded() {
-            // Done before (`Host::card_back`).
-            shadow.copy_back_done(declared);
             continue;
         }
-        // Each byte compared once: the world declares dozens of views
-        // of its 174 MB heap that overlap almost entirely, and comparing
-        // every one whole was gigabytes a frame (0.3-0.5 s) for the few
-        // MB shaders wrote. Only ranges that overlap or touch are
-        // joined: what lies between two was not given to shaders (the
-        // snapshot does not hold it).
         let mut sorted = declared.clone();
         sorted.sort_unstable();
         let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -4783,12 +4714,20 @@ fn hand_back(back: &[Declared]) {
                 _ => spans.push((from, to)),
             }
         }
-        for (from, to) in spans {
-            let written = shadow.copy_back(from, to - from);
-            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::compared(from, to - from, written);
-        }
+        work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+    }
+    #[cfg(feature = "diagnostics")]
+    let scanning = std::time::Instant::now();
+    let found = crate::shadow::find_all(&work);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
+    for ((shadow, from, to), found) in work.iter().zip(found) {
+        let written = shadow.copy_back_with(*from, to - from, Some(found));
+        COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::compared(*from, to - from, written);
+    }
+    for (shadow, declared) in back {
         shadow.copy_back_done(declared);
     }
 }
@@ -5243,7 +5182,6 @@ impl Host {
                         // pieces and flags those whose hash is another.
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        let joins = rehash_runs() || own.is_some();
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
@@ -5252,14 +5190,17 @@ impl Host {
                             let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
                             for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
                                 match runs.last_mut() {
-                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                                    Some(last) if (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
                                     _ => runs.push(run),
                                 }
                             }
                             runs
                         };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        // The same pieces in fewer passes: runs of pieces that
+                        // touch, each piece once, not a pass per range sent up
+                        // (it was `VICTORY_CARD_REHASH_RUNS=1`, every launcher's).
+                        // Run 102 sent up 514 ranges a frame: 514 passes before.
+                        let runs = crate::shadow::joined_piece_runs(runs);
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
@@ -7974,10 +7915,8 @@ impl HostList {
             && continues((*d, *s, *n), (dst as usize, src as usize, len))
         {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
-            if join_copies() {
-                *n += len;
-                return;
-            }
+            *n += len;
+            return;
         }
         deferred
             .copies
@@ -10395,8 +10334,7 @@ impl Meter {
                 if passes + compares > 0.0 {
                     tracing::info!(
                         "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                         ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
-                        if rehash_runs() { "on" } else { "off" }
+                         ranges were sent up, {compares:.0} compare passes"
                     );
                 }
             }
@@ -10426,8 +10364,7 @@ impl Meter {
                 if copies > 0.0 {
                     tracing::info!(
                         "title buffer copies recorded per frame: {copies:.0}, of them {joined:.0} continue the one before \
-                         (VICTORY_JOIN_COPIES=1 makes those one copy with it: now {})",
-                        if join_copies() { "on" } else { "off" }
+                         and are made one copy with it"
                     );
                 }
             }

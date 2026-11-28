@@ -6,6 +6,7 @@
 #[cfg(windows)]
 mod agility;
 mod census;
+mod defaults;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
@@ -182,7 +183,12 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    let defaults = defaults::apply();
     victory_core::logging::init("info");
+    match defaults {
+        Some(set) => tracing::info!(set, "the launchers' settings are the program's own (VICTORY_DEFAULTS=0: not)"),
+        None => tracing::info!("the launchers' settings left unset (VICTORY_DEFAULTS=0)"),
+    }
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

@@ -1793,60 +1793,24 @@ fn for_pieces_of(from: usize, to: usize, mut f: impl FnMut(usize, usize)) {
     }
 }
 
-/// Copies `len` bytes, on several threads if they are many: a snapshot of
-/// the world's big heap is 100-170 MB per submission, 2-4 GB a frame, and
-/// one thread copies some 8 GB/s.
-///
-/// # Safety
-/// Both ranges are valid for `len` bytes and do not overlap.
-unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
-    const PER_THREAD: usize = 16 << 20;
-    let threads = (len / PER_THREAD).clamp(1, 6);
-    if threads == 1 {
-        // SAFETY: the caller's.
-        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
-        return;
-    }
-    let (src, dst, each) = (src as usize, dst as usize, len.div_ceil(threads));
-    std::thread::scope(|s| {
-        for i in 0..threads {
-            let at = (i * each).min(len);
-            let n = each.min(len - at);
-            s.spawn(move || {
-                // SAFETY: a part of the caller's ranges.
-                unsafe { std::ptr::copy_nonoverlapping((src + at) as *const u8, (dst + at) as *mut u8, n) };
-            });
-        }
-    });
-}
-
-/// Whether the snapshots of a submission's shader-written ranges, and the
-/// compare that finds what the shaders wrote, run on several threads
-/// across ranges (`VICTORY_WIDE_BACK=1`; off by default).
-///
-/// Both ran range by range on the submitting thread, a range on several
-/// threads only if it was 16 MiB or more. The ranges left on the CPU's side
-/// since the big buffers went to the card are small and many: in run 86,
-/// 7,024 declared ranges a frame, 375 MB of them compared after the card
-/// ran in 563 pieces of work, none of 16 MiB: 51 ms a frame of snapshots
-/// and 35 ms of comparing, one thread, bound by one core's memory speed.
-///
-/// With the switch a submission's snapshots are noted as it is prepared
-/// and taken together when its refreshes are done, just before it goes to
-/// the card ([`take_snapshots`]), and the compares of everything declared
-/// run together after the card ([`find_all`]), both cut into pieces of
-/// work of about 1 MiB for a few threads that are kept ([`wide`]). The
-/// bytes taken and the bytes compared are the same ones: a range's bytes
-/// cannot change between the moment it is declared and the end of the
-/// preparing (a declared range is left alone by every refresh, the title's
-/// own copies write title memory and not the copy, and the card runs the
-/// lists only afterwards).
-pub(crate) fn wide_back() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // On by default; `VICTORY_WIDE_BACK=0` turns it off.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_BACK").is_none_or(|v| v != "0"))
-}
-
+// The snapshots of a submission's shader-written ranges, and the compare
+// that finds what the shaders wrote, run on several threads across ranges
+// (this was `VICTORY_WIDE_BACK`, on by default and in every launcher; the
+// range-by-range path on the submitting thread is gone).
+//
+// Range by range, a range on several threads only if it was 16 MiB or
+// more, was slow once the big buffers went to the card: what is left on the
+// CPU's side is small and many (run 86: 7,024 declared ranges a frame, 375
+// MB compared in 563 pieces of work, none of 16 MiB; 51 ms a frame of
+// snapshots and 35 ms of comparing on one thread). A submission's
+// snapshots are noted as it is prepared and taken together when its
+// refreshes are done, just before it goes to the card ([`take_snapshots`]),
+// and the compares of everything declared run together after the card
+// ([`find_all`]), both cut into pieces of about 1 MiB for a few threads that
+// are kept ([`wide`]). The bytes taken and the bytes compared are the same
+// ones: a declared range is left alone by every refresh, the title's own
+// copies write title memory and not the copy, and the card runs the lists
+// only afterwards.
 type Job = Box<dyn FnOnce() + Send>;
 
 #[derive(Clone, Copy)]
@@ -3967,26 +3931,14 @@ impl Shadow {
             }
             return;
         }
-        if wide_back() {
-            // Noted, and taken with the submission's other snapshots when
-            // its refreshes are done (`take_snapshots`): the range is
-            // declared from here on, so nothing changes its bytes before
-            // then. The snapshot's memory stays where it is until the
-            // range is done with (`copy_back_done`).
-            let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
-            let (data, snapshot) = (self.data as usize, snapshot.as_mut_ptr() as usize);
-            snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, snapshot + from, to - from)));
-            return;
-        }
-        for (from, to) in parts {
-            if from < to {
-                // SAFETY: the copy's mapping and the snapshot's allocation
-                // (`pooled`) both hold `total` bytes, and `to <= total`.
-                unsafe {
-                    copy_wide(self.data.add(from), snapshot.as_mut_ptr().add(from), to - from);
-                }
-            }
-        }
+        // Noted, and taken with the submission's other snapshots when its
+        // refreshes are done (`take_snapshots`): the range is declared from
+        // here on, so nothing changes its bytes before then. The snapshot's
+        // memory stays where it is until the range is done with
+        // (`copy_back_done`).
+        let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, snapshot) = (self.data as usize, snapshot.as_mut_ptr() as usize);
+        snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, snapshot + from, to - from)));
     }
 
     /// After the submission ran: copies the bytes its shaders wrote back
@@ -3998,13 +3950,8 @@ impl Shadow {
     /// written. The range must lie in ranges declared with
     /// [`Shadow::writing`] and not yet done: `Host::execute` passes the
     /// union of a submission's ranges, each byte once, then calls
-    /// [`Shadow::copy_back_done`].
-    pub(crate) fn copy_back(&self, address: usize, len: usize) -> usize {
-        self.copy_back_with(address, len, None)
-    }
-
-    /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
-    /// that differ from the snapshot, found beforehand ([`find_all`]).
+    /// [`Shadow::copy_back_done`]. `found`, if given, is the pieces of the
+    /// range that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
         if self.place.is_some() {
             return 0;
