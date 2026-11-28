@@ -44,6 +44,64 @@ done and measured.
 5. **Measure**, builder on, with and without the port, then decide whether
    it becomes the default.
 
+## What the trace programs are (run rt-1129, 2026-11-29)
+
+Series S, `VICTORY_BVH_BUILDER=1`, shaders saved with
+`VICTORY_SHADER_SAVE`, sorted with
+`cargo run --release -p victory-shader --example trace_programs -- <dir>`.
+Six minutes (the run ended out of memory: 4 MB upload buffers refused,
+0x8007000E) gave 14 programs with node tests, all compute, all but one
+32-lane:
+
+| program | instructions | node tests |
+|---|---|---|
+| `CS_LaserLightShadowRaytracing` | 639 | 2 |
+| `CS_IrradianceCache_ShadowTrace_WithFar` | 956 | 2 |
+| `CS_RaytraceShadows_Mixed` | 1,467 | 3 |
+| `CS_TraceShadowRays_Checkerboard` | 2,233 | 2 |
+| `CS_GatherAlphaVBuffer_WithFar` | 3,437 | 4 |
+| `CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled` | 3,620 | 4 |
+| `CS_CollisionRaytraced` (64 lanes) | 3,750 | 1 |
+| `CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar` | 3,934 | 5 |
+| `CS_RTDistantShadowTrace32_Tiled` | 4,146 | 8 |
+| `CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled` | 4,342 | 6 |
+| `CS_RTDistantShadowTraceLeakPlug32_Tiled` | 4,821 | 10 |
+| `CS_IrradianceCache_GatherVBuffer_WithFar` | 7,320 | 8 |
+| `CS_Primary_GatherVBuffer_WithFar` | 7,710 | 8 |
+| `CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar` | 9,416 | 7 |
+
+Read by hand: `CS_LaserLightShadowRaytracing` (`32ed072b9f845048`). Its
+walk is not hand-written by the title: it has the shape of a **`RayQuery`
+the console's compiler expanded inline** into the driver's own traversal
+(the shape of AMD's open-source ray-tracing library, GPURT):
+
+- a top level walked by one wave together (node pointer and child list in
+  scalar registers and lane slots of one vector register, the stack in
+  shared memory from byte 0, 256 entries);
+- at an instance node (kind 6) the instance's dwords 12-15 are read (mask
+  and flags tested against `0xd5000000`, the bottom level's base in
+  dwords 14-15) and the ray is moved into the instance's space with the
+  3x4 matrix at the node's bytes 64-111;
+- a bottom level walked per lane with a short stack in shared memory
+  (from byte 1024, wrapping, `ds_wrxchg`) and the structure's parent table
+  when the stack runs out;
+- at a triangle: `t = numerator / denominator`, taken if `0 <= t <
+  t_max`, with the facing culled by the ray's flags and the triangle
+  node's dword 12 (geometry flags) read; the hit keeps the node pointer
+  and makes `t` the new `t_max` (closest hit);
+- a limit of 65,534 node tests;
+- the program's output: `t + 0.04` when something was hit (or the limit
+  reached), else `FLT_MAX`.
+
+So each trace program is one or more `RayQuery`s the title wrote in HLSL,
+and the port puts the `RayQuery` back: the ray (origin, direction, `t_min`,
+`t_max`, flags, mask) is what goes into the expanded code, and the results
+(committed status, `t`, the hit's node pointer, barycentrics, instance)
+are what comes out of it. If the node formats are GPURT's, its public
+source also answers the questions below (instance layout and matrix,
+geometry flags, primitive indices in the triangle node's spare dwords);
+check that next.
+
 ## Open questions (each needs a game run or a dump)
 
 - **The instance's matrix** (top level, 128 bytes, a 3x4 matrix in dwords
