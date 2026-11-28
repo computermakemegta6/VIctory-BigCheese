@@ -40,7 +40,8 @@ function Save-Settings {
 $gameDir = ''
 if (Test-Path $folderFile) { $gameDir = ((Get-Content $folderFile -TotalCount 1) -as [string]).Trim() }
 function Test-GameDir([string]$dir) {
-    return $dir -and (Test-Path -LiteralPath (Join-Path $dir $exeName))
+    # (Join-Path throws for a drive that is not there, an unplugged one.)
+    try { return $dir -and [IO.File]::Exists([IO.Path]::Combine($dir, $exeName)) } catch { return $false }
 }
 
 # The data folder the launcher uses (its VICTORY_DATA_DIR line).
@@ -150,6 +151,182 @@ $title = New-Panel 12 46
 [void](New-Label $title 'VIctory-BigCheese' 0 6 $title.Width 34 $titleFont $cheese)
 $title.Controls[0].TextAlign = 'MiddleCenter'
 
+# ------------------------------------------------------------ updates
+# A release's zip has version.txt (its tag) next to BigCheese-Launcher.cmd.
+# With it the launcher asks GitHub for the newest release, in the
+# background; a newer one shows a bar with an Update button. Update
+# downloads the release's zip, checks its SHA-256 against the one GitHub
+# lists, unpacks it into .update and starts launcher\apply-update.ps1,
+# which copies it over this folder once the launcher has closed (the
+# settings, the game folder and the saves are not in the zip and stay).
+# Without version.txt (a play or build folder) nothing is asked.
+# BIGCHEESE_UPDATE_FEED: a release's JSON file instead of GitHub's (tests);
+# BIGCHEESE_UPDATE_TEST=1: no questions, and the launcher is not started again.
+$versionFile = Join-Path $root 'version.txt'
+$updateDir = Join-Path $root '.update'
+$zipName = 'VIctory-BigCheese-win64.zip'
+$feed = $(if ($env:BIGCHEESE_UPDATE_FEED) { $env:BIGCHEESE_UPDATE_FEED } else { 'https://api.github.com/repos/computermakemegta6/VIctory-BigCheese/releases/latest' })
+$testing = $env:BIGCHEESE_UPDATE_TEST -eq '1'
+$updateState = [hashtable]::Synchronized(@{ phase = 'idle' })
+
+function ConvertTo-Version([string]$tag) {
+    $v = $null
+    $parts = @(($tag.Trim() -replace '^v', '') -split '\.')
+    while ($parts.Count -lt 3) { $parts += '0' }
+    if ([version]::TryParse(($parts[0..2] -join '.'), [ref]$v)) { return $v }
+    return $null
+}
+
+function Start-Background([scriptblock]$work, $arg) {
+    $ps = [PowerShell]::Create()
+    [void]$ps.AddScript($work).AddArgument($updateState).AddArgument($arg)
+    [void]$ps.BeginInvoke()
+}
+
+$checkWork = {
+    param($s, $feed)
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        if ($feed -match '^https?://') {
+            $json = Invoke-RestMethod -Uri $feed -TimeoutSec 15 -Headers @{ 'User-Agent' = 'VIctory-BigCheese-launcher'; Accept = 'application/vnd.github+json' }
+        } else {
+            $json = Get-Content -LiteralPath $feed -Raw | ConvertFrom-Json
+        }
+        $asset = @($json.assets | Where-Object { $_.name -eq 'VIctory-BigCheese-win64.zip' })[0]
+        if (-not $asset) { throw 'the newest release has no VIctory-BigCheese-win64.zip' }
+        $s.tag = [string]$json.tag_name
+        $s.url = [string]$asset.browser_download_url
+        $s.digest = [string]$asset.digest
+        $s.size = [long]$asset.size
+        $s.phase = 'checked'
+    } catch {
+        $s.error = $_.Exception.Message
+        $s.phase = 'check-failed'
+    }
+}
+
+$downloadWork = {
+    param($s, $a)
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        New-Item -ItemType Directory -Force -Path $a.dir | Out-Null
+        $request = [Net.WebRequest]::Create($a.url)
+        if ($request -is [Net.HttpWebRequest]) { $request.UserAgent = 'VIctory-BigCheese-launcher' }
+        $response = $request.GetResponse()
+        $in = $response.GetResponseStream()
+        $out = [IO.File]::Create($a.zip)
+        try {
+            $buffer = New-Object byte[] (1MB)
+            $got = 0L
+            while (($n = $in.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $out.Write($buffer, 0, $n)
+                $got += $n
+                $s.got = $got
+            }
+        } finally { $out.Close(); $in.Close(); $response.Close() }
+        $s.phase = 'verifying'
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $stream = [IO.File]::OpenRead($a.zip)
+        try { $hash = ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant() } finally { $stream.Close() }
+        if ("sha256:$hash" -ne $a.digest.ToLowerInvariant()) { throw "the download's SHA-256 is $hash, not the one GitHub lists ($($a.digest))" }
+        $s.phase = 'unpacking'
+        if (Test-Path -LiteralPath $a.new) { Remove-Item -LiteralPath $a.new -Recurse -Force }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($a.zip, $a.new)
+        $top = Get-ChildItem -LiteralPath $a.new -Recurse -Filter 'BigCheese-Launcher.cmd' | Select-Object -First 1
+        if (-not $top) { throw 'the zip has no BigCheese-Launcher.cmd' }
+        if (-not (Test-Path -LiteralPath (Join-Path $top.DirectoryName 'launcher\apply-update.ps1'))) { throw 'the zip has no launcher\apply-update.ps1' }
+        $s.from = $top.DirectoryName
+        $s.phase = 'ready'
+    } catch {
+        $s.error = $_.Exception.Message
+        $s.phase = 'failed'
+    }
+}
+
+$updateBar = New-Panel 66 54
+$updateBar.Visible = $false
+$updateText = New-Label $updateBar '' 10 6 ($updateBar.Width - 120) 42 $small ([System.Drawing.Color]::White)
+$updateButton = New-Button $updateBar 'Update' ($updateBar.Width - 104) 10 94 34 $true
+
+function Start-Update {
+    if (Get-Process -Name 'victory*' -ErrorAction SilentlyContinue) {
+        $updateText.Text = 'Close the game first, then press Update.'
+        return
+    }
+    $mb = [math]::Round($updateState.size / 1MB)
+    if (-not $testing) {
+        $answer = [System.Windows.Forms.MessageBox]::Show($form,
+            "Download VIctory-BigCheese $($updateState.tag) ($mb MB) from GitHub and put it in this folder?`n`nYour settings, game folder and saves stay. The launcher closes and opens again when it is done.",
+            'Update', 'YesNo', 'Question')
+        if ($answer -ne 'Yes') { return }
+    }
+    $updateButton.Enabled = $false
+    $updateState.got = 0L
+    $updateState.phase = 'downloading'
+    Start-Background $downloadWork @{
+        url = $updateState.url; digest = $updateState.digest; dir = $updateDir
+        zip = (Join-Path $updateDir $zipName); new = (Join-Path $updateDir 'new')
+    }
+}
+$updateButton.Add_Click({ Start-Update })
+
+function Complete-Update {
+    # The updater runs from its own copy: the one in launcher\ is replaced.
+    $script = Join-Path $updateDir 'apply-update.ps1'
+    Copy-Item -LiteralPath (Join-Path $updateState.from 'launcher\apply-update.ps1') -Destination $script -Force
+    $arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -Root `"$($root.TrimEnd('\'))`" -From `"$($updateState.from)`" -WaitPid $PID"
+    Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WindowStyle Hidden
+    $form.Close()
+}
+
+$updateTimer = New-Object System.Windows.Forms.Timer
+$updateTimer.Interval = 250
+$updateTimer.Add_Tick({
+    switch ($updateState.phase) {
+        'checked' {
+            $updateState.phase = 'shown'
+            $have = ConvertTo-Version ((Get-Content -LiteralPath $versionFile -TotalCount 1) -as [string])
+            $new = ConvertTo-Version $updateState.tag
+            if ($have -and $new -and $new -gt $have -and $updateState.digest -match '^sha256:[0-9a-fA-F]{64}$') {
+                $updateText.Text = "VIctory-BigCheese $($updateState.tag) is out (you have $((Get-Content -LiteralPath $versionFile -TotalCount 1).Trim()))."
+                $updateText.ForeColor = $cheese
+                $updateBar.Visible = $true
+                if ($testing) { Start-Update }
+            } else {
+                $updateTimer.Stop()
+                if ($testing) { $form.Close() }
+            }
+        }
+        'check-failed' {
+            $updateTimer.Stop()
+            if ($testing) { $form.Close() }
+        }
+        'downloading' {
+            $updateText.Text = 'Downloading {0}: {1:N0} of {2:N0} MB' -f $updateState.tag, ($updateState.got / 1MB), ($updateState.size / 1MB)
+        }
+        'verifying' { $updateText.Text = 'Checking the download...' }
+        'unpacking' { $updateText.Text = 'Unpacking...' }
+        'ready' {
+            $updateState.phase = 'applying'
+            $updateText.Text = 'Putting the new files in; the launcher opens again.'
+            Complete-Update
+        }
+        'failed' {
+            $updateState.phase = 'shown'
+            $updateText.Text = "The update did not work: $($updateState.error)"
+            $updateText.ForeColor = [System.Drawing.Color]::FromArgb(255, 170, 150)
+            $updateButton.Enabled = $true
+            if ($testing) { $form.Close() }
+        }
+    }
+})
+if ((Test-Path -LiteralPath $versionFile) -and -not $env:BIGCHEESE_LAUNCHER_SHOT) {
+    $updateState.phase = 'checking'
+    Start-Background $checkWork $feed
+    $updateTimer.Start()
+}
+
 # ------------------------------------------------------------ page 1: game folder
 $page1 = New-Panel ($form.ClientSize.Height - 232) 220
 [void](New-Label $page1 'Game folder' 14 12 200 22 $bold $cheese)
@@ -196,7 +373,7 @@ $seriesX = New-Object System.Windows.Forms.RadioButton
 $seriesX.Text = 'Series X (recommended)'
 $seriesX.SetBounds(14, 214, $page2.Width - 28, 24)
 $seriesS = New-Object System.Windows.Forms.RadioButton
-$seriesS.Text = 'Series S (less detail, less memory, trees flicker)'
+$seriesS.Text = 'Series S (less detail, less memory, more tree flicker)'
 $seriesS.SetBounds(14, 240, $page2.Width - 28, 24)
 foreach ($r in $seriesX, $seriesS) {
     $r.Font = $bold; $r.ForeColor = [System.Drawing.Color]::White

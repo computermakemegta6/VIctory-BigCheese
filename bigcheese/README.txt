@@ -32,6 +32,17 @@ How to play
 3. The first start translates the game's shaders once (a few minutes). Then the
    game starts. Keep the black window open; closing it quits the game.
 
+Updates (from v2.3.4 on)
+  When a newer VIctory-BigCheese is out, the launcher shows a bar at the top
+  with an Update button: it downloads the release's zip from GitHub, checks
+  it against the SHA-256 GitHub lists for it, and puts the new files over
+  this folder, then opens again. Your settings, game folder, shader cache and
+  saves stay. Close the game before you press it. If something goes wrong,
+  .update\log.txt says what, and the downloaded zip in .update can be
+  extracted by hand. The launcher only asks GitHub when version.txt is next
+  to BigCheese-Launcher.cmd (every release zip has it); delete version.txt
+  and it never asks.
+
 Which launcher? (in the Other-Launchers folder)
   Play-16GB-RAM.cmd  the 16 GB tweaks: the game sees a Series S (about 7.6 GB
                      for the game instead of 13.5), more buffers in the card's
@@ -205,9 +216,9 @@ Known problems
 --------------
 - Busy scenes are limited by one CPU thread that hands every frame to the card.
 - Textures of what just came into view can appear late.
-- Series S only (the 16 GB launchers without the launcher window, or Series S
-  picked in it): trees, plants and far buildings flicker outdoors in some
-  places. Series X does not.
+- Trees, plants and far buildings flicker outdoors in some places: a lot in
+  Series S (the 16 GB launchers without the launcher window, or Series S
+  picked in it), much less in Series X.
 
 
 Licence and source
