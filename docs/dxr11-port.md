@@ -2,9 +2,11 @@
 
 Started 2026-11-29. Status: the triangles of a structure and the top
 level's instances are read on the CPU, as a reference
-(`crates/victory-shader/src/dxr.rs`), the same walk runs as a compute
-pass on the card (`crates/victory-gpu/src/dxr.rs`), and the emitter writes
-`RayQuery` code that runs on the card and finds what the title's walk finds
+(`crates/victory-shader/src/dxr.rs`), the same walks run as a compute
+pass on the card (`crates/victory-gpu/src/dxr/flatten.rs`), host bottom
+and top levels are made from them each frame
+(`crates/victory-gpu/src/dxr/scene.rs`), and the emitter writes `RayQuery`
+code that runs on the card and finds what the title's walk finds
 (`emit/ray_query_tests.rs`, RX 9060 XT). Nothing runs in the game yet.
 
 ## Why
@@ -32,8 +34,10 @@ done and measured.
    with the title's node pointer for it. Its vertices keep the node test's
    order, so the host's barycentrics are the title's I and J and the
    front faces agree (clockwise, as DXR's default).
+   `dxr::instances` does the same for a top level's instances.
 2. **The same walk on the card** (done, not hooked in): `victory-gpu`'s
-   `dxr::Flatten`, one thread per structure, reads nodes the way
+   `dxr::flatten::Flatten`, one thread per structure (bottom levels, or a
+   top level's instances with `top`), reads nodes the way
    translated programs read title memory by address (the page directory
    and the memory copies' raw views) and writes each structure's vertices
    (36 bytes a triangle, ready for a host build) and node pointers into
@@ -45,10 +49,34 @@ done and measured.
    node budget, and a triangle named by two boxes is listed twice; the
    stack holds 64 pointers. To run after the builder's stages and the
    static structures' unpacking in a frame.
-3. **Host structures**: `BuildRaytracingAccelerationStructure` for each
-   bottom level from piece 2's list (rebuilt when the title's builder
-   writes it, kept when only the static ones were unpacked once); a top
-   level each frame from the title's instances.
+3. **Host structures** (done, not hooked in): `dxr::scene::Scene`. The
+   title never says which structures it has, so they are found through
+   its top level, each frame on the card: the top level's instances are
+   listed (piece 2, `top`); one thread per instance reads it and its
+   bottom level's header, looks the bottom level up in a table of host
+   ones (base, root, header marks and size) and writes a D3D12 instance;
+   the host top level is built from them. A bottom level not in the table
+   (or whose header changed: written over) gives an instance switched off
+   and is reported; the CPU reads the reports once the card is done with
+   the frame and builds those bottom levels in a following frame (NaN
+   vertices in the slots past the last triangle, room for as many
+   triangles as the header's element count, twice that if it filled).
+   Static ones (instance dword 14 bit 30) are built once and kept; the
+   others again every frame. The instance's matrix is the inverse of the
+   one the trace programs apply (dwords 16-27, world to object), so it
+   does not depend on what dwords 0-11 hold. For piece 4: a hit's
+   primitive index leads to the title's node pointer through the pointer
+   pool (`Scene::pointers`, from the table entry's first slot), its
+   instance index to the title's instance (`Scene::listed`). Geometry is
+   built not opaque (opacity is a triangle at a time in the title's
+   nodes). The test (`the_host_structures_find_the_titles_triangles_
+   through_its_instances`, RX 9060 XT; the trace program compiled with the
+   SDK's DXC at test time) puts a top level over a static, a moving (scaled
+   and moved) and an unreadable bottom level in title memory, runs three
+   frames and traces rays through the host top level: hit distance,
+   instance index and id, primitive index and the title's node pointer
+   agree, the moving one alone is built again. Not yet: compaction of the
+   static ones, refits instead of rebuilds, a cap on the memory they take.
 4. **The traversal in the trace programs**: the translator finds each
    program's walk (the loop around `image_bvh*_intersect_ray`, with its
    stack in shared memory) and puts one `RayQuery` in its place, then gives
@@ -152,12 +180,18 @@ the ray with a translation (dwords 16-18) and then a 3x3 matrix (19-27),
 where GPURT today keeps its inverse matrix at dword 0. So dwords 0-11 are
 taken to be the application's object-to-world matrix, the one a host
 instance takes (`dxr::Instance`; `Instance::inverse_error` checks it on a
-dump: near 0 when the two are each other's inverse).
+dump: near 0 when the two are each other's inverse). The host top level
+does not rely on it: it inverts dwords 16-27, the matrix the trace
+programs use.
 
 ## Open questions (each needs a game run or a dump)
 
-- **Dwords 0-11 really object to world**: run `Instance::inverse_error`
-  over a dump's instances (`VICTORY_MEMORY_DUMP`).
+- **Dwords 0-11 really object to world** (no longer needed by the host
+  top level): run `Instance::inverse_error` over a dump's instances
+  (`VICTORY_MEMORY_DUMP`).
+- **Header dword 3 as a bottom level's triangle count**: the host
+  structure's room is taken from it (and doubled when the flattening
+  fills it); a dump would say whether it counts triangles or primitives.
 - **The walk's results**: which registers the title's loop leaves (hit
   distance, the node pointer of the hit, barycentrics, the instance), and
   in what form. Plan: save the trace programs (`VICTORY_SHADER_SAVE=<dir>`

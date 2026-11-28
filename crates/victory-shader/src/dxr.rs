@@ -49,7 +49,8 @@ pub struct Left {
     pub outside: usize,
     /// Box nodes reached a second time (a structure written over can loop).
     pub again: usize,
-    /// Instance or procedural nodes (kinds 6 and 7) in a bottom level.
+    /// Kinds the walk does not take: instance and procedural nodes in a
+    /// bottom level, triangle and procedural nodes in a top level.
     pub other: usize,
     /// Nodes that could not be read.
     pub unread: usize,
@@ -91,74 +92,119 @@ pub fn flatten(
     read: &mut dyn FnMut(u64) -> Option<[u32; 28]>,
     limit: usize,
 ) -> Flattened {
-    let mut out = Flattened::default();
+    let mut triangles = Vec::new();
+    let left = walk(structure, read, limit, false, &mut |pointer, words| {
+        triangles.push(Triangle {
+            vertices: bvh::triangle_vertices(words, bvh::kind(pointer)),
+            pointer,
+        });
+    });
+    Flattened { triangles, left }
+}
+
+/// A top level's instances a ray can reach.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Instances {
+    /// Their node pointers (kind 6), each once, in the order a walk that
+    /// takes children in order meets them.
+    pub pointers: Vec<u64>,
+    pub left: Left,
+}
+
+/// The instances a ray can reach in top level `structure`, as [`flatten`]
+/// lists a bottom level's triangles. An instance node (128 bytes) is not
+/// read and not counted against `limit`; triangle and procedural nodes
+/// count as [`Left::other`].
+pub fn instances(
+    structure: Structure,
+    read: &mut dyn FnMut(u64) -> Option<[u32; 28]>,
+    limit: usize,
+) -> Instances {
+    let mut pointers = Vec::new();
+    let left = walk(structure, read, limit, true, &mut |pointer, _| {
+        pointers.push(pointer)
+    });
+    Instances { pointers, left }
+}
+
+/// The walk under [`flatten`] (`top` false: the leaves are triangles) and
+/// [`instances`] (`top`: the leaves are instances, not read).
+fn walk(
+    structure: Structure,
+    read: &mut dyn FnMut(u64) -> Option<[u32; 28]>,
+    limit: usize,
+    top: bool,
+    leaf: &mut dyn FnMut(u64, &[u32; 28]),
+) -> Left {
+    let mut left = Left::default();
     let mut boxes_seen: HashSet<u64> = HashSet::new();
-    let mut triangles_seen: HashSet<u64> = HashSet::new();
+    let mut leaves_seen: HashSet<u64> = HashSet::new();
     let mut stack = vec![structure.root];
     let mut read_nodes = 0usize;
     while let Some(pointer) = stack.pop() {
         let offset = (pointer >> 3) << 6;
         let kind = bvh::kind(pointer);
-        let bytes = if kind == 5 { 128 } else { 64 };
+        let is_leaf = if top { kind == 6 } else { kind <= 3 };
+        let bytes = if kind == 5 || (top && kind == 6) {
+            128
+        } else {
+            64
+        };
         if offset
             .checked_add(bytes)
             .is_none_or(|end| end > structure.size)
         {
-            out.left.outside += 1;
+            left.outside += 1;
             continue;
         }
         let address = structure.base.wrapping_add(offset);
-        match kind {
-            0..=3 => {
-                if !triangles_seen.insert(pointer) {
-                    // Two boxes that name one triangle: the host must hold
-                    // it once, or a ray would hit it twice.
-                    continue;
-                }
-            }
-            4 | 5 => {
-                if !boxes_seen.insert(address) {
-                    out.left.again += 1;
-                    continue;
-                }
-            }
-            _ => {
-                out.left.other += 1;
+        if is_leaf {
+            if !leaves_seen.insert(pointer) {
+                // Two boxes that name one triangle (or instance): the host
+                // must hold it once, or a ray would hit it twice.
                 continue;
             }
+            if top {
+                leaf(pointer, &[0; 28]);
+                continue;
+            }
+        } else if kind == 4 || kind == 5 {
+            if !boxes_seen.insert(address) {
+                left.again += 1;
+                continue;
+            }
+        } else {
+            left.other += 1;
+            continue;
         }
         if read_nodes == limit {
-            out.left.stopped = stack.len() + 1;
+            left.stopped = stack.len() + 1;
             break;
         }
         read_nodes += 1;
         let Some(words) = read(address) else {
-            out.left.unread += 1;
+            left.unread += 1;
             continue;
         };
-        match kind {
-            0..=3 => out.triangles.push(Triangle {
-                vertices: bvh::triangle_vertices(&words, kind),
-                pointer,
-            }),
-            _ => {
-                let bounds = if kind == 4 {
-                    bvh::boxes16(&words)
-                } else {
-                    bvh::boxes32(&words)
-                };
-                // Last child pushed first, so the list keeps child order.
-                for (child, b) in bvh::children(&words).iter().zip(&bounds).rev() {
-                    // What the node test never returns: no child, or a box
-                    // switched off (minimum x NaN).
-                    if *child != bvh::NONE && !b[0].is_nan() {
-                        stack.push(u64::from(*child));
-                    }
-                }
+        if is_leaf {
+            leaf(pointer, &words);
+            continue;
+        }
+        let bounds = if kind == 4 {
+            bvh::boxes16(&words)
+        } else {
+            bvh::boxes32(&words)
+        };
+        // Last child pushed first, so the list keeps child order.
+        for (child, b) in bvh::children(&words).iter().zip(&bounds).rev() {
+            // What the node test never returns: no child, or a box switched
+            // off (minimum x NaN).
+            if *child != bvh::NONE && !b[0].is_nan() {
+                stack.push(u64::from(*child));
             }
         }
     }
-    out
+    left
 }
 
 /// One of the title's top-level instances (128 bytes; the node an instance
@@ -541,5 +587,51 @@ pub(crate) mod tests {
             .count();
         assert_eq!(near, 1);
         assert!(got.left.none());
+    }
+
+    #[test]
+    fn a_top_levels_instances_are_listed_in_child_order() {
+        // Root (32-bit) over a 16-bit box and an instance; the 16-bit box
+        // over two instances, a triangle, and a box switched off.
+        let wide = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+        let mut m = HashMap::new();
+        m.insert(
+            0xc0,
+            box16(
+                [at(0x200, 6), at(0x280, 6), at(0x100, 0), at(0x300, 6)],
+                [wide, wide, wide, OFF],
+            ),
+        );
+        m.insert(
+            0x40,
+            box32(
+                [at(0xc0, 4), at(0x100, 6), at(0x400, 6), at(0x200, 6)],
+                [wide; 4],
+            ),
+        );
+        let memory = Memory(m);
+        let s = Structure {
+            base: BASE,
+            size: 0x380,
+            root: u64::from(at(0x40, 5)),
+        };
+        let got = instances(s, &mut memory.reader(), 100);
+        let want: Vec<u64> = [at(0x200, 6), at(0x280, 6), at(0x100, 6)]
+            .map(u64::from)
+            .to_vec();
+        assert_eq!(got.pointers, want);
+        // The triangle is another kind; 0x400 is past the end; 0x200 is
+        // named twice and listed once.
+        assert_eq!(
+            got.left,
+            Left {
+                outside: 1,
+                other: 1,
+                ..Left::default()
+            }
+        );
+        // Instances are not read: only the two boxes are.
+        assert_eq!(instances(s, &mut memory.reader(), 2).pointers, want);
+        assert!(instances(s, &mut memory.reader(), 1).left.stopped > 0);
     }
 }
