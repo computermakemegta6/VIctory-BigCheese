@@ -52,6 +52,8 @@ mod framegen;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod dxr;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;

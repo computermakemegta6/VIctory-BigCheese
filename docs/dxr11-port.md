@@ -2,8 +2,9 @@
 
 Started 2026-11-29. Status: the triangles of a structure and the top
 level's instances are read on the CPU, as a reference
-(`crates/victory-shader/src/dxr.rs`), and the emitter writes `RayQuery`
-code that runs on the card and finds what the title's walk finds
+(`crates/victory-shader/src/dxr.rs`), the same walk runs as a compute
+pass on the card (`crates/victory-gpu/src/dxr.rs`), and the emitter writes
+`RayQuery` code that runs on the card and finds what the title's walk finds
 (`emit/ray_query_tests.rs`, RX 9060 XT). Nothing runs in the game yet.
 
 ## Why
@@ -31,10 +32,19 @@ done and measured.
    with the title's node pointer for it. Its vertices keep the node test's
    order, so the host's barycentrics are the title's I and J and the
    front faces agree (clockwise, as DXR's default).
-2. **The same walk on the card**: a compute pass, after the builder's
-   stages and the static structures' unpacking in a frame, that writes the
-   vertex list and the pointer table of each structure that changed; its
-   tests compare against `dxr::flatten`.
+2. **The same walk on the card** (done, not hooked in): `victory-gpu`'s
+   `dxr::Flatten`, one thread per structure, reads nodes the way
+   translated programs read title memory by address (the page directory
+   and the memory copies' raw views) and writes each structure's vertices
+   (36 bytes a triangle, ready for a host build) and node pointers into
+   the room it is given, with what it left out counted as `dxr::flatten`
+   counts it. Its WARP tests compare it with `dxr::flatten` (same
+   triangles in the same order, same counts, a page with no copy, a short
+   node budget, a full list, pointers past the end, instance kinds). Where
+   it differs: no set of nodes seen, so a looping structure ends at the
+   node budget, and a triangle named by two boxes is listed twice; the
+   stack holds 64 pointers. To run after the builder's stages and the
+   static structures' unpacking in a frame.
 3. **Host structures**: `BuildRaytracingAccelerationStructure` for each
    bottom level from piece 2's list (rebuilt when the title's builder
    writes it, kept when only the static ones were unpacked once); a top
