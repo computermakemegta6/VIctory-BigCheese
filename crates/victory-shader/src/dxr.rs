@@ -86,7 +86,11 @@ pub struct Structure {
 /// The triangles a ray can reach in `structure`. `read` gives the first 28
 /// dwords at a byte address (a 64-byte node's dwords 16-27 are not read);
 /// at most `limit` nodes are read.
-pub fn flatten(structure: Structure, read: &mut dyn FnMut(u64) -> Option<[u32; 28]>, limit: usize) -> Flattened {
+pub fn flatten(
+    structure: Structure,
+    read: &mut dyn FnMut(u64) -> Option<[u32; 28]>,
+    limit: usize,
+) -> Flattened {
     let mut out = Flattened::default();
     let mut boxes_seen: HashSet<u64> = HashSet::new();
     let mut triangles_seen: HashSet<u64> = HashSet::new();
@@ -96,7 +100,10 @@ pub fn flatten(structure: Structure, read: &mut dyn FnMut(u64) -> Option<[u32; 2
         let offset = (pointer >> 3) << 6;
         let kind = bvh::kind(pointer);
         let bytes = if kind == 5 { 128 } else { 64 };
-        if offset.checked_add(bytes).is_none_or(|end| end > structure.size) {
+        if offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > structure.size)
+        {
             out.left.outside += 1;
             continue;
         }
@@ -135,7 +142,11 @@ pub fn flatten(structure: Structure, read: &mut dyn FnMut(u64) -> Option<[u32; 2
                 pointer,
             }),
             _ => {
-                let bounds = if kind == 4 { bvh::boxes16(&words) } else { bvh::boxes32(&words) };
+                let bounds = if kind == 4 {
+                    bvh::boxes16(&words)
+                } else {
+                    bvh::boxes32(&words)
+                };
                 // Last child pushed first, so the list keeps child order.
                 for (child, b) in bvh::children(&words).iter().zip(&bounds).rev() {
                     // What the node test never returns: no child, or a box
@@ -183,7 +194,8 @@ impl Instance {
         let f = |i: usize| f32::from_bits(words[i]);
         let object_to_world = std::array::from_fn(|r| std::array::from_fn(|c| f(4 * r + c)));
         // Row r: the matrix row at dwords 19 + 3r, the translation at 16 + r.
-        let world_to_object = std::array::from_fn(|r| [f(19 + 3 * r), f(20 + 3 * r), f(21 + 3 * r), f(16 + r)]);
+        let world_to_object =
+            std::array::from_fn(|r| [f(19 + 3 * r), f(20 + 3 * r), f(21 + 3 * r), f(16 + r)]);
         let root = words[14] & ROOT_BITS;
         Self {
             object_to_world,
@@ -208,8 +220,16 @@ impl Instance {
     pub fn to_object(&self, p: [f32; 3]) -> [f32; 3] {
         std::array::from_fn(|r| {
             let m = &self.world_to_object[r];
-            let first = if r == 0 { m[0].mul_add(p[0], m[3]) } else { m[1].mul_add(p[1], m[3]) };
-            let second = if r == 0 { m[1].mul_add(p[1], first) } else { m[0].mul_add(p[0], first) };
+            let first = if r == 0 {
+                m[0].mul_add(p[0], m[3])
+            } else {
+                m[1].mul_add(p[1], m[3])
+            };
+            let second = if r == 0 {
+                m[1].mul_add(p[1], first)
+            } else {
+                m[0].mul_add(p[0], first)
+            };
             m[2].mul_add(p[2], second)
         })
     }
@@ -236,31 +256,38 @@ impl Instance {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::bvh::tests::{box32, box16, triangles};
-    use crate::bvh::{Ray, NONE};
+    use crate::bvh::tests::{box16, box32, triangles};
+    use crate::bvh::{NONE, Ray};
     use std::collections::HashMap;
 
     const BASE: u64 = 0x40_0000_0000;
 
     /// A structure in memory: nodes by their offset from `BASE`.
-    struct Memory(HashMap<u64, [u32; 28]>);
+    pub(crate) struct Memory(pub(crate) HashMap<u64, [u32; 28]>);
 
     impl Memory {
-        fn reader(&self) -> impl FnMut(u64) -> Option<[u32; 28]> + '_ {
+        pub(crate) fn reader(&self) -> impl FnMut(u64) -> Option<[u32; 28]> + '_ {
             |address| self.0.get(&(address - BASE)).copied()
         }
     }
 
     /// The pointer of the node at `offset` (a multiple of 64) of `kind`.
-    fn at(offset: u64, kind: u32) -> u32 {
+    pub(crate) fn at(offset: u64, kind: u32) -> u32 {
         (offset >> 6 << 3) as u32 | kind
     }
 
     /// The bounds of some points, a little wider.
     fn around(points: &[[f32; 3]]) -> [f32; 6] {
-        let mut b = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        let mut b = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
         for p in points {
             for a in 0..3 {
                 b[a] = b[a].min(p[a] - 0.01);
@@ -275,9 +302,14 @@ mod tests {
     /// A small structure as the title's builder lays one out: a 32-bit root
     /// box with a 16-bit box and a triangle node under it, the 16-bit box
     /// over two triangle nodes, one with a pair of triangles.
-    fn world() -> (Memory, Structure) {
+    pub(crate) fn world() -> (Memory, Structure) {
         let near = [[0.0, 2.0, 5.0], [2.0, -2.0, 5.0], [-2.0, -2.0, 5.0]];
-        let pair = [[4.0, 0.0, 8.0], [6.0, 0.0, 8.0], [4.0, 2.0, 8.0], [6.0, 2.0, 8.0]];
+        let pair = [
+            [4.0, 0.0, 8.0],
+            [6.0, 0.0, 8.0],
+            [4.0, 2.0, 8.0],
+            [6.0, 2.0, 8.0],
+        ];
         let far = [[-6.0, 0.0, 12.0], [-4.0, 0.0, 12.0], [-5.0, 2.0, 12.0]];
         let mut m = HashMap::new();
         // Offsets: root 0x40 (128 bytes), box16 0xc0, triangle nodes 0x100,
@@ -296,21 +328,36 @@ mod tests {
         let all: Vec<[f32; 3]> = pair.iter().chain(&far).copied().collect();
         m.insert(
             0x40,
-            box32([at(0xc0, 4), at(0x100, 0), NONE, NONE], [around(&all), around(&near), OFF, OFF]),
+            box32(
+                [at(0xc0, 4), at(0x100, 0), NONE, NONE],
+                [around(&all), around(&near), OFF, OFF],
+            ),
         );
-        (Memory(m), Structure { base: BASE, size: 0x1c0, root: u64::from(at(0x40, 5)) })
+        (
+            Memory(m),
+            Structure {
+                base: BASE,
+                size: 0x1c0,
+                root: u64::from(at(0x40, 5)),
+            },
+        )
     }
 
     /// The nearest hit along `ray` as the title's programs find it: a walk
     /// with a stack, the node test at each node.
-    fn walked(memory: &Memory, s: Structure, ray: &Ray) -> Option<(f32, u64)> {
+    pub(crate) fn walked(memory: &Memory, s: Structure, ray: &Ray) -> Option<(f32, u64)> {
         let mut stack = vec![s.root];
         let mut best: Option<(f32, u64)> = None;
         while let Some(p) = stack.pop() {
             let words = memory.0[&((p >> 3) << 6)];
             let r = bvh::intersect(&words, bvh::kind(p), ray, true);
             if bvh::kind(p) >= 4 {
-                stack.extend(r.iter().rev().filter(|&&c| c != NONE).map(|&c| u64::from(c)));
+                stack.extend(
+                    r.iter()
+                        .rev()
+                        .filter(|&&c| c != NONE)
+                        .map(|&c| u64::from(c)),
+                );
             } else {
                 let [t, det, ..] = r.map(f32::from_bits);
                 if t != f32::INFINITY && det != 0.0 {
@@ -345,11 +392,17 @@ mod tests {
         let got = flatten(s, &mut memory.reader(), 100);
         assert!(got.left.none(), "{:?}", got.left);
         let pointers: Vec<u64> = got.triangles.iter().map(|t| t.pointer).collect();
-        assert_eq!(pointers, [at(0x140, 0), at(0x140, 1), at(0x180, 0), at(0x100, 0)].map(u64::from));
+        assert_eq!(
+            pointers,
+            [at(0x140, 0), at(0x140, 1), at(0x180, 0), at(0x100, 0)].map(u64::from)
+        );
         // The vertices are those the node test uses, in its order.
         for t in &got.triangles {
             let words = memory.0[&((t.pointer >> 3) << 6)];
-            assert_eq!(t.vertices, bvh::triangle_vertices(&words, bvh::kind(t.pointer)));
+            assert_eq!(
+                t.vertices,
+                bvh::triangle_vertices(&words, bvh::kind(t.pointer))
+            );
         }
     }
 
@@ -380,7 +433,11 @@ mod tests {
         root[4 + 6] = f32::NAN.to_bits();
         memory.0.insert(0x40, root);
         let got = flatten(s, &mut memory.reader(), 100);
-        assert!(got.triangles.iter().all(|t| t.pointer != u64::from(at(0x100, 0))));
+        assert!(
+            got.triangles
+                .iter()
+                .all(|t| t.pointer != u64::from(at(0x100, 0)))
+        );
         assert_eq!(got.triangles.len(), 3);
     }
 
@@ -400,7 +457,16 @@ mod tests {
         }
         memory.0.insert(0xc0, box16(bvh::children(&b), bounds));
         let got = flatten(s, &mut memory.reader(), 100);
-        assert_eq!(got.left, Left { outside: 1, again: 1, other: 1, unread: 0, stopped: 0 });
+        assert_eq!(
+            got.left,
+            Left {
+                outside: 1,
+                again: 1,
+                other: 1,
+                unread: 0,
+                stopped: 0
+            }
+        );
         // A limit stops the walk and says so.
         let short = flatten(s, &mut memory.reader(), 2);
         assert!(short.left.stopped > 0);
@@ -409,11 +475,19 @@ mod tests {
 
     /// An instance turned a quarter about y, then moved, written as the
     /// title's builder lays one out.
-    fn instance_words(root: u32) -> [u32; 32] {
+    pub(crate) fn instance_words(root: u32) -> [u32; 32] {
         // Object to world: x' = z + 10, y' = y + 20, z' = -x + 30.
-        let to_world = [[0.0, 0.0, 1.0, 10.0], [0.0, 1.0, 0.0, 20.0], [-1.0, 0.0, 0.0, 30.0f32]];
+        let to_world = [
+            [0.0, 0.0, 1.0, 10.0],
+            [0.0, 1.0, 0.0, 20.0],
+            [-1.0, 0.0, 0.0, 30.0f32],
+        ];
         // Its inverse: x = 30 - z', y = y' - 20, z = x' - 10.
-        let to_object = [[0.0, 0.0, -1.0, 30.0], [0.0, 1.0, 0.0, -20.0], [1.0, 0.0, 0.0, -10.0f32]];
+        let to_object = [
+            [0.0, 0.0, -1.0, 30.0],
+            [0.0, 1.0, 0.0, -20.0],
+            [1.0, 0.0, 0.0, -10.0f32],
+        ];
         let mut w = [0u32; 32];
         for r in 0..3 {
             for c in 0..4 {
@@ -460,7 +534,11 @@ mod tests {
         }
         memory.0.insert(0x40, root);
         let got = flatten(s, &mut memory.reader(), 100);
-        let near = got.triangles.iter().filter(|t| t.pointer == u64::from(at(0x100, 0))).count();
+        let near = got
+            .triangles
+            .iter()
+            .filter(|t| t.pointer == u64::from(at(0x100, 0)))
+            .count();
         assert_eq!(near, 1);
         assert!(got.left.none());
     }

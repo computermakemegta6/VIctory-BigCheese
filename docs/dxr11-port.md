@@ -1,8 +1,10 @@
 # Porting the title's ray tracing to DXR 1.1
 
-Started 2026-11-29. Status: piece 1 (the triangles of a structure and the top
-level's instances, on the CPU, as a reference) is in `crates/victory-shader/src/dxr.rs`. Nothing
-runs in the game yet.
+Started 2026-11-29. Status: the triangles of a structure and the top
+level's instances are read on the CPU, as a reference
+(`crates/victory-shader/src/dxr.rs`), and the emitter writes `RayQuery`
+code that runs on the card and finds what the title's walk finds
+(`emit/ray_query_tests.rs`, RX 9060 XT). Nothing runs in the game yet.
 
 ## Why
 
@@ -43,6 +45,22 @@ done and measured.
    the loop's results as the title's walk would have left them.
 5. **Measure**, builder on, with and without the port, then decide whether
    it becomes the default.
+
+Under all of these: **`RayQuery` in the emitter** (done). `Shader` has
+`ray_query`, `ray_query_trace`, `ray_query_proceed`, `ray_query_commit`,
+`ray_query_state`, `ray_query_vector` and `acceleration_structure` (an
+SRV of a top level from the view heap), the `dx.op` codes 178-214 as DXC
+writes them, and declares ray tracing tier 1.1 (flag bit 25, `SFI0`
+0x10_0000) while any of them is left after the clean-up. The clean-up
+keeps them in order: `Proceed`, `Commit` and `TraceRayInline` count as
+writes, the state reads as reads of memory. `emit/ray_query_tests.rs`
+builds a host bottom level from `dxr::flatten`'s triangles of a structure
+in the title's format, a top level from one of its instances
+(`dxr::Instance`, object to world from dwords 0-11), and traces 1,131 rays
+with a program the emitter writes: every one finds the triangle the
+title's walk with the node test finds, its distance (to 1e-4), its
+barycentrics (I and J) and its facing (DXR's front face is the node test's
+positive denominator).
 
 ## What the trace programs are (run rt-1129, 2026-11-29)
 

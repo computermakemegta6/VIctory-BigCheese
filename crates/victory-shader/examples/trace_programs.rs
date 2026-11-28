@@ -15,7 +15,10 @@ fn names(container: &[u8]) -> Vec<String> {
     let mut at = 0;
     while at + 3 < container.len() {
         if &container[at..at + 3] == b"CS_" {
-            let end = container[at..].iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(container.len(), |n| at + n);
+            let end = container[at..]
+                .iter()
+                .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                .map_or(container.len(), |n| at + n);
             if end - at > 4 {
                 let name = String::from_utf8_lossy(&container[at..end]).into_owned();
                 if !out.contains(&name) {
@@ -31,21 +34,41 @@ fn names(container: &[u8]) -> Vec<String> {
 }
 
 fn main() {
-    let dir = std::env::args().nth(1).expect("the folder VICTORY_SHADER_SAVE named");
+    let dir = std::env::args()
+        .nth(1)
+        .expect("the folder VICTORY_SHADER_SAVE named");
     let mut found = 0;
-    let mut entries: Vec<_> = std::fs::read_dir(&dir).expect("a folder").flatten().map(|e| e.path()).collect();
+    let mut entries: Vec<_> = std::fs::read_dir(&dir)
+        .expect("a folder")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
     entries.sort();
     for path in entries {
         if path.extension().is_none_or(|e| e != "cdxil") {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        let Ok(c) = Container::parse(&bytes) else { continue };
-        let Some(part) = c.part(FourCC::DXIL) else { continue };
-        let Ok(programs) = victory_shader::native_programs(part.data) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(c) = Container::parse(&bytes) else {
+            continue;
+        };
+        let Some(part) = c.part(FourCC::DXIL) else {
+            continue;
+        };
+        let Ok(programs) = victory_shader::native_programs(part.data) else {
+            continue;
+        };
         for (n, p) in programs.iter().enumerate() {
-            let Ok(code) = victory_shader::gfx10::decode(&p.code) else { continue };
-            let count = |prefix: &str| code.iter().filter(|i| i.name().is_some_and(|x| x.starts_with(prefix))).count();
+            let Ok(code) = victory_shader::gfx10::decode(&p.code) else {
+                continue;
+            };
+            let count = |prefix: &str| {
+                code.iter()
+                    .filter(|i| i.name().is_some_and(|x| x.starts_with(prefix)))
+                    .count()
+            };
             let bvh = count("image_bvh");
             if bvh == 0 {
                 continue;
