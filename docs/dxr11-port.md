@@ -1,7 +1,7 @@
 # Porting the title's ray tracing to DXR 1.1
 
-Started 2026-11-29. Status: piece 1 (the triangles of a structure, on the
-CPU, as a reference) is in `crates/victory-shader/src/dxr.rs`. Nothing
+Started 2026-11-29. Status: piece 1 (the triangles of a structure and the top
+level's instances, on the CPU, as a reference) is in `crates/victory-shader/src/dxr.rs`. Nothing
 runs in the game yet.
 
 ## Why
@@ -102,15 +102,34 @@ source also answers the questions below (instance layout and matrix,
 geometry flags, primitive indices in the triangle node's spare dwords);
 check that next.
 
+## The node formats, against GPURT
+
+GPURT (github.com/GPUOpen-Drivers/gpurt, MIT, `src/shadersClean/common/
+gfx10/*1_0.hlsli`) and the title's code agree on:
+
+- **Triangle nodes**: vertices 0-3 at bytes 0-47, the geometry index (bits
+  23:0) and geometry flags at 48, the primitive indices of triangles 0 and
+  1 at 52 and 56, the id dword at 60 with a byte per triangle: I and J
+  sources (bits 1:0, 3:2), double-sided (4), flip winding (5), procedural
+  (6), opaque (7). GPURT keeps at most two triangles a node. A host hit
+  gives `PrimitiveIndex` and `GeometryIndex` from these, through
+  `dxr::flatten`'s node pointer.
+- **Instance dwords 12-15**: as D3D12's instance (id 23:0 and mask 31:24;
+  contribution 23:0 and flags 31:24), then the bottom level. The title's
+  `CS_LaserLightShadowRaytracing` tests the mask against its ray mask
+  (`0xd5`) and reads the flags' culling bits, as DXR does.
+
+They differ in the rest of the instance: the title's trace programs move
+the ray with a translation (dwords 16-18) and then a 3x3 matrix (19-27),
+where GPURT today keeps its inverse matrix at dword 0. So dwords 0-11 are
+taken to be the application's object-to-world matrix, the one a host
+instance takes (`dxr::Instance`; `Instance::inverse_error` checks it on a
+dump: near 0 when the two are each other's inverse).
+
 ## Open questions (each needs a game run or a dump)
 
-- **The instance's matrix** (top level, 128 bytes, a 3x4 matrix in dwords
-  0-11): world to object, as AMD's format usually has it, or object to
-  world? DXR's instance takes object to world. Check with
-  `VICTORY_MEMORY_DUMP` against a known object's position.
-- **Instance ids, masks and flags**: which of the title's bits map onto
-  DXR's `InstanceID`, `InstanceMask` and flags, and whether the title culls
-  by mask in its own code.
+- **Dwords 0-11 really object to world**: run `Instance::inverse_error`
+  over a dump's instances (`VICTORY_MEMORY_DUMP`).
 - **The walk's results**: which registers the title's loop leaves (hit
   distance, the node pointer of the hit, barycentrics, the instance), and
   in what form. Plan: save the trace programs (`VICTORY_SHADER_SAVE=<dir>`

@@ -150,6 +150,91 @@ pub fn flatten(structure: Structure, read: &mut dyn FnMut(u64) -> Option<[u32; 2
     out
 }
 
+/// One of the title's top-level instances (128 bytes; the node an instance
+/// pointer, kind 6, names), as its trace programs read it
+/// (`docs/dxr11-port.md`):
+///
+/// | dwords | holds |
+/// |---|---|
+/// | 0-11 | a 3x4 matrix, rows of four (taken to be the instance's object-to-world, as the application gave it: check with a dump) |
+/// | 12 | instance id (bits 23:0), mask (31:24), as D3D12's instance |
+/// | 13 | hit-group contribution (23:0), flags (31:24), as D3D12's |
+/// | 14 | the bottom level's root pointer (29:0; all ones: none), bit 30 set for the static world's |
+/// | 15 | the bottom level's base address in 256-byte units |
+/// | 16-27 | world to object as the trace programs apply it: translation (16-18), then the 3x3 matrix by rows (19-21, 22-24, 25-27) |
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Instance {
+    pub object_to_world: [[f32; 4]; 3],
+    pub world_to_object: [[f32; 4]; 3],
+    pub id_and_mask: u32,
+    pub contribution_and_flags: u32,
+    /// The bottom level's root pointer; `None` for an instance with none.
+    pub root: Option<u32>,
+    /// The bottom level's base address (node pointers count from it).
+    pub base: u64,
+}
+
+/// The root pointer's bits in instance dword 14.
+const ROOT_BITS: u32 = 0x3fff_ffff;
+
+impl Instance {
+    /// The instance in `words` (its 128 bytes).
+    pub fn read(words: &[u32; 32]) -> Self {
+        let f = |i: usize| f32::from_bits(words[i]);
+        let object_to_world = std::array::from_fn(|r| std::array::from_fn(|c| f(4 * r + c)));
+        // Row r: the matrix row at dwords 19 + 3r, the translation at 16 + r.
+        let world_to_object = std::array::from_fn(|r| [f(19 + 3 * r), f(20 + 3 * r), f(21 + 3 * r), f(16 + r)]);
+        let root = words[14] & ROOT_BITS;
+        Self {
+            object_to_world,
+            world_to_object,
+            id_and_mask: words[12],
+            contribution_and_flags: words[13],
+            root: (root != ROOT_BITS).then_some(root),
+            base: u64::from(words[15]) << 8,
+        }
+    }
+
+    /// The mask (bits 31:24 of dword 12); a ray skips the instance when its
+    /// own mask has none of these bits.
+    pub fn mask(&self) -> u32 {
+        self.id_and_mask >> 24
+    }
+
+    /// A world-space point in the instance's space, as the trace programs
+    /// move a ray's origin: fused multiply-adds onto the translation, x
+    /// then y then z for the first row, y then x then z for the others (the
+    /// order `CS_LaserLightShadowRaytracing`'s code has).
+    pub fn to_object(&self, p: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|r| {
+            let m = &self.world_to_object[r];
+            let first = if r == 0 { m[0].mul_add(p[0], m[3]) } else { m[1].mul_add(p[1], m[3]) };
+            let second = if r == 0 { m[1].mul_add(p[1], first) } else { m[0].mul_add(p[0], first) };
+            m[2].mul_add(p[2], second)
+        })
+    }
+
+    /// How far the two matrices are from being each other's inverse: the
+    /// largest difference from the identity of their product. Near 0 when
+    /// dwords 0-11 are object to world, as [`Instance`] takes them.
+    pub fn inverse_error(&self) -> f32 {
+        let (a, b) = (&self.object_to_world, &self.world_to_object);
+        let mut worst = 0f32;
+        for r in 0..3 {
+            for c in 0..4 {
+                // (b * a)[r][c], the 4th row of each being (0 0 0 1).
+                let mut v = b[r][0] * a[0][c] + b[r][1] * a[1][c] + b[r][2] * a[2][c];
+                if c == 3 {
+                    v += b[r][3];
+                }
+                let want = if r == c { 1.0 } else { 0.0 };
+                worst = worst.max((v - want).abs());
+            }
+        }
+        worst
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +405,48 @@ mod tests {
         let short = flatten(s, &mut memory.reader(), 2);
         assert!(short.left.stopped > 0);
         assert!(short.triangles.len() < got.triangles.len());
+    }
+
+    /// An instance turned a quarter about y, then moved, written as the
+    /// title's builder lays one out.
+    fn instance_words(root: u32) -> [u32; 32] {
+        // Object to world: x' = z + 10, y' = y + 20, z' = -x + 30.
+        let to_world = [[0.0, 0.0, 1.0, 10.0], [0.0, 1.0, 0.0, 20.0], [-1.0, 0.0, 0.0, 30.0f32]];
+        // Its inverse: x = 30 - z', y = y' - 20, z = x' - 10.
+        let to_object = [[0.0, 0.0, -1.0, 30.0], [0.0, 1.0, 0.0, -20.0], [1.0, 0.0, 0.0, -10.0f32]];
+        let mut w = [0u32; 32];
+        for r in 0..3 {
+            for c in 0..4 {
+                w[4 * r + c] = to_world[r][c].to_bits();
+            }
+            w[16 + r] = to_object[r][3].to_bits();
+            for c in 0..3 {
+                w[19 + 3 * r + c] = to_object[r][c].to_bits();
+            }
+        }
+        w[12] = 0x80 << 24 | 1234;
+        w[13] = 0x01 << 24 | 7;
+        w[14] = 1 << 30 | root;
+        w[15] = (0x12_3456_7800u64 >> 8) as u32;
+        w
+    }
+
+    #[test]
+    fn an_instance_reads_as_the_trace_programs_use_it() {
+        let i = Instance::read(&instance_words(at(0x40, 5)));
+        assert_eq!(i.root, Some(at(0x40, 5)));
+        assert_eq!(i.base, 0x12_3456_7800);
+        assert_eq!((i.mask(), i.id_and_mask & 0xff_ffff), (0x80, 1234));
+        assert_eq!(i.contribution_and_flags >> 24, 1);
+        assert_eq!(i.inverse_error(), 0.0);
+        // A world point at the object's (1, 2, 3) comes back to it.
+        assert_eq!(i.to_object([13.0, 22.0, 29.0]), [1.0, 2.0, 3.0]);
+        // Dwords 0-11 that are not the inverse of 16-27 show.
+        let mut scaled = instance_words(0);
+        scaled[0] = 2f32.to_bits();
+        assert!(Instance::read(&scaled).inverse_error() > 0.5);
+        // All root bits set: no bottom level.
+        assert_eq!(Instance::read(&instance_words(ROOT_BITS)).root, None);
     }
 
     #[test]
