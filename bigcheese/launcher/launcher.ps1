@@ -368,11 +368,12 @@ $page2.Visible = $false
 $rt = New-Check $page2 'Ray tracing' 'Reflections and shadows traced; about half the fps in busy streets.' 38 ($settings.rt -eq '1')
 $ram16 = New-Check $page2 '16 GB of RAM' 'Memory settings for a PC with 16 GB of RAM.' 88 ($settings.ram16 -eq '1')
 $vram8 = New-Check $page2 '8 GB graphics card' 'Card memory sized for 8 GB (a first guess, not measured).' 138 ($settings.vram8 -eq '1')
-# For the Lossless Scaling app (or another tool that captures the window and
-# generates frames over it): the window borderless and the size of the
-# monitor, and our FSR frame generation out of the run, so that two frame
-# generators never run one over the other. docs\lossless-scaling.md.
-$lossless = New-Check $page2 'Lossless Scaling' 'For the Lossless Scaling app: borderless, our frame gen off.' 188 ($settings.lossless -eq '1')
+# For frame generation from outside the game: the Lossless Scaling app (paid,
+# on Steam), AMD Fluid Motion Frames or NVIDIA Smooth Motion (in the
+# driver). The window borderless and the size of the monitor, and our FSR
+# frame generation out of the run, so that two frame generators never run
+# one over the other. README.txt and docs\lossless-scaling.md.
+$lossless = New-Check $page2 'Lossless Scaling / AFMF' 'Their frame gen, not ours: Lossless Scaling (Steam app) or AFMF.' 188 ($settings.lossless -eq '1')
 [void](New-Label $page2 'Console' 14 240 200 22 $bold $cheese)
 $seriesX = New-Object System.Windows.Forms.RadioButton
 $seriesX.Text = 'Series X (recommended)'

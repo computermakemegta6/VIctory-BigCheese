@@ -1,13 +1,16 @@
-# Lossless Scaling with VIctory-BigCheese
+# Lossless Scaling and AFMF with VIctory-BigCheese
 
-Lossless Scaling (the Steam app) captures a game's window and draws its own
-generated frames (LSFG) or upscaled picture over it. It works with this fork
-once the window is a plain borderless one and our own frame generation is out
-of the run.
+Lossless Scaling (a separate paid app on Steam, not part of this download)
+captures a game's window and draws its own generated frames (LSFG) or
+upscaled picture over it. It works with this fork once the window is a plain
+borderless one and our own frame generation is out of the run. The launcher's
+**Lossless Scaling / AFMF** option does both; it does the same for the
+drivers' frame generation (below).
 
-## Setting it up
+## Setting up Lossless Scaling
 
-1. In the BigCheese launcher, page 2, tick **Lossless Scaling**, then PLAY.
+1. In the BigCheese launcher, page 2, tick **Lossless Scaling / AFMF**, then
+   PLAY.
    The game starts borderless and the size of its monitor, and AMD's FSR frame
    generation is not loaded at all (F7 does nothing in this mode). FSR
    upscaling stays on.
@@ -22,6 +25,24 @@ of the run.
      never in exclusive full screen.
 3. Click into the game window, then press Lossless Scaling's Scale hotkey
    (Ctrl+Alt+S unless you changed it), or its Scale button with a countdown.
+
+The settings are in Lossless Scaling's own window, not in the game; Alt+Enter
+(game windowed) or Alt+Tab gets to it.
+
+## Without Lossless Scaling: the drivers' frame generation
+
+Tick the same launcher option, then:
+
+- **AMD Fluid Motion Frames** (free, Radeon RX 6000 or newer): AMD Software:
+  Adrenalin Edition (Alt+R), Gaming, Graphics, turn on AMD Fluid Motion
+  Frames, for all games or in a profile for `victory.exe` (the program that
+  runs the game, not the game's own exe). Adrenalin's overlay
+  (Ctrl+Shift+O) shows the generated frame rate.
+- **NVIDIA Smooth Motion** (free, RTX 40 or 50): the NVIDIA app, Graphics,
+  Program Settings, `victory.exe`, Smooth Motion On.
+
+Neither has been measured with this fork yet: both work on D3D12 games in
+borderless full screen, which is what the option gives.
 
 Alt+Enter switches the game between a window and borderless full screen at any
 time, with or without the launcher option.
