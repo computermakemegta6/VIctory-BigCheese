@@ -123,12 +123,43 @@ done and measured.
      and a top level missing from the table is taken for a bottom level:
      a thread that walked a listed top level and then a ray in an unlisted
      one would keep a floor that is not that ray's. So the table must list
-     every top level the dispatch's programs walk, or none. Where the top
-     level's address comes from in the trace programs (a constant, a
-     descriptor in the title's heap, the top walk's first pointer) has to
-     be read from the saved programs of a run with the builder on
-     (`CS_LaserLightShadowRaytracing` first). Then the translator can
-     report it, or the host can read it.
+     every top level the dispatch's programs walk, or none.
+   - **Where the top level's address comes from** (read from the 14
+     saved programs of rt-1129, `rt-shaders-1129/*.sp3.txt`): each top
+     walk starts from a four-dword *view* the program loads. The address
+     is in the view's dwords 0-1 (40 bits, on 256 bytes). The root's node
+     pointer is the dword at that address + 48 (header dword 12, as
+     `dxr::Structure` has it). The two node-test forms use it this way:
+     - **32-bit form** (`image_bvh_intersect_ray`, e.g. the laser
+       program): the node test's descriptor dword 0 is the address >> 8,
+       and the pointer counts from it.
+     - **64-bit form** (`image_bvh64_intersect_ray`): the descriptor is
+       the whole address space (base 0), and the pointer is address / 8
+       plus the root.
+
+     In 10 of the 14 programs, that view comes from the program's
+     resource table (`s_load_dwordx4` at table offsets 0x20, 0x40, 0x60,
+     0x80, 0xa0 or 0x180), so it is a title view the host translates. In 2
+     programs it is read from a constant buffer (`s_buffer_load_dwordx4`,
+     offsets 0x28 and 0x110). In 2 programs a quick look did not settle
+     it. A bottom walk's base instead comes from the instance node it
+     passed (dwords 12-15, read from title memory inside the walk loop).
+     Two things follow:
+     - **The translator can tell the two kinds of node test apart.** Each
+       node test can be marked top or bottom by where its pointer or
+       descriptor comes from: a view or constant loaded once before the
+       loop (top), or an instance node read in the loop (bottom). Then a
+       top test outside every table entry gives floor 0 and a fresh
+       state, instead of being taken for a bottom level. That closes the
+       stale-floor hole, so the table no longer has to be complete.
+     - **The host can learn the top levels.** It can do this from the
+       views the trace programs read addresses from (`VIEW_ADDRESSES`),
+       or, to cover the constant-buffer cases, from a report the guided
+       test writes. A top test whose structure is not in the table can
+       append the address it started from to a small buffer, which the
+       host reads back by fence and starts a `Scene` for. A candidate
+       that is not a top level shows itself: a top-mode flatten finds no
+       instances, or finds triangles (`Left::other`).
    - **Known gap:** a structure the title has written over (see Open
      questions) is as broken in the host's copy. The superset holds only
      for what the host could flatten; a triangle it left out could make
