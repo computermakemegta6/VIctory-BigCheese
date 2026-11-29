@@ -67,7 +67,7 @@ jobs:
           $subject = git log -1 --format=%s
           gh release delete amd-latest --repo $env:GITHUB_REPOSITORY --cleanup-tag --yes 2>$null
           $notes = @"
-          Test build of the amd branch at $short: $subject
+          Test build of the amd branch at ${short}: $subject
 
           Built automatically from every push to amd; not a numbered release. Tick **Test builds** in the launcher to get these, or download the zip and open BigCheese-Launcher.cmd. The package contains no game files.
           "@
