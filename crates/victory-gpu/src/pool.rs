@@ -10,9 +10,11 @@
 //! forty seconds of a world without its textures.
 //! `VICTORY_TEXTURE_POOL=0` makes every one an allocation of its own again.
 //!
-//! A piece given back is used again only two seconds later (nothing the card
-//! was told before that is still running: Windows resets a card that takes
-//! that long over one submission), and by then no list names it (the owners' rule, as for allocations of their own): a
+//! A piece given back is tagged with the host queue's fence
+//! ([`crate::fenced::Tag::mark`]) and used again only once that fence and
+//! the layer's lag after it have passed (or 2.5 s later, if no more
+//! submissions come; before, always 2.5 s: memory sat idle for some forty
+//! frames). By then no list names it (the owners' rule, as for allocations of their own): a
 //! texture's piece comes back when the last reference to the host texture
 //! goes (an object of ours the texture holds says so), a staging buffer's
 //! when the last list that recorded its copy is reset.
@@ -61,7 +63,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tight = crate::residency::tight_ram();
     let limit = spares_for(memory, crate::host::keep_freed() && !pressure && !trim, tune_32, trim, tight);
     SPARES.store(limit, Ordering::Relaxed);
-    let tick = now();
+    let tick = crate::fenced::Now::read();
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
@@ -99,10 +101,15 @@ fn spares_for(memory: Option<[u64; 4]>, keep: bool, is_32gb: bool, trim: bool, t
     }
 }
 
-/// Milliseconds until a piece given back is used again. (It was three
-/// frames, a tenth of a second while the title shows a loading screen at 30
-/// a second, with up to 18 submissions in the air.)
-const REST: u64 = 2500;
+/// Milliseconds a piece given back rested before it was used again, when
+/// time decided it. (It was three frames before that, a tenth of a second
+/// while the title shows a loading screen at 30 a second, with up to 18
+/// submissions in the air.) Now its fence tag decides
+/// ([`crate::fenced::Tag`]): used again once the submissions begun or queued
+/// when it came back have finished, and the layer's lag after them; or this
+/// long after it came back, if no more submissions came to count out the lag.
+#[cfg(test)]
+const REST: u64 = crate::fenced::SETTLE_MS;
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -223,7 +230,7 @@ struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    resting: crate::fenced::Fenced<Piece>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -234,12 +241,12 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: crate::fenced::Fenced::new(), spare: 0, most, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
-    fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
+    fn take(&mut self, len: u64, align: u64, now: crate::fenced::Now, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
     }
 
@@ -249,7 +256,7 @@ impl<B: Clone> Pool<B> {
         &mut self,
         len: u64,
         align: u64,
-        now: u64,
+        now: crate::fenced::Now,
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
@@ -307,13 +314,13 @@ impl<B: Clone> Pool<B> {
     /// A new block from `make`, unless one was refused less than 500 ms ago
     /// (codec-d/cool_fox 08e4574d: a refused 64 MiB block is not asked for
     /// again for each small texture; the blocks there are still used).
-    fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
-        if now < self.retry_growth_at {
+    fn grow(&mut self, now: crate::fenced::Now, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
+        if now.ms < self.retry_growth_at {
             return None;
         }
         let block = make();
         if block.is_none() {
-            self.retry_growth_at = now.saturating_add(500);
+            self.retry_growth_at = now.ms.saturating_add(500);
         }
         block
     }
@@ -330,24 +337,23 @@ impl<B: Clone> Pool<B> {
         i
     }
 
-    fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+    /// `piece` is given back, used by work up to `tag`: free once the fence
+    /// passed it ([`crate::fenced::Tag::passed`]).
+    fn give(&mut self, piece: Piece, tag: crate::fenced::Tag) {
+        self.resting.push(tag, piece);
     }
 
-    /// Makes the pieces that rested long enough free, and lets go of empty
+    /// Makes the pieces whose fence passed free, and lets go of empty
     /// blocks past [`SPARE`].
-    fn rested(&mut self, now: u64) {
+    fn rested(&mut self, now: crate::fenced::Now) {
         self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
     }
 
     /// [`Pool::rested`] with at most `limit` empty blocks kept; `sweep`: the
     /// empty blocks are looked at even if no piece came back.
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+    fn reclaim(&mut self, now: crate::fenced::Now, limit: usize, sweep: bool) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
-            && ready <= now
-        {
-            self.resting.pop_front();
+        while let Some(piece) = self.resting.pop_passed(now) {
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 any |= block.free.whole(BLOCK);
@@ -406,7 +412,7 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        lock(&STAGING).give(self.0, crate::fenced::Tag::mark());
     }
 }
 
@@ -418,7 +424,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, crate::fenced::Now::read(), || {
         // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
         // while commit is short; those a draw samples now still get one.)
         let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
@@ -485,7 +491,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            lock(&TEXTURES).give(gone.piece, crate::fenced::Tag::mark());
         }
         left
     }
@@ -692,7 +698,7 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), crate::fenced::Now::read(), Ripe::now(), || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -744,7 +750,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            lock(&TEXTURES).give(piece, crate::fenced::Tag::mark());
             None
         }
     }
@@ -753,6 +759,16 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A made-up moment: `ms`, no submission finished (time decides).
+    fn t(ms: u64) -> crate::fenced::Now {
+        crate::fenced::Now::at(ms, 0)
+    }
+
+    /// A piece given back at `ms`, before any submission.
+    fn g(ms: u64) -> crate::fenced::Tag {
+        crate::fenced::Tag::at(0, ms)
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {
@@ -763,31 +779,31 @@ mod tests {
             None
         };
         for size in [704008, 179720, 179720, 24080, 48648, 524288, 89616, 351760] {
-            assert!(pool.take(size, 512, 12, refuse).is_none());
+            assert!(pool.take(size, 512, t(12), refuse).is_none());
         }
         assert_eq!(calls.get(), 1);
-        assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+        assert!(pool.take(24080, 512, t(1012), || Some(1)).is_some());
     }
 
     #[test]
     fn budget_tick_reclaims_idle_blocks_without_reusing_live_or_resting_pieces() {
         let mut pool = Pool::new(STAGING_KEPT);
-        let (held, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
-        let (resting, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(2)).unwrap();
-        pool.give(resting, 0);
+        let (held, _, _) = pool.take(BLOCK / 2, 1, t(0), || Some(1)).unwrap();
+        let (resting, _, _) = pool.take(BLOCK / 2, 1, t(0), || Some(2)).unwrap();
+        pool.give(resting, g(0));
         for i in 0..12 {
             pool.add(i, 0);
         }
-        pool.reclaim(0, SPARE_KEPT, true);
+        pool.reclaim(t(0), SPARE_KEPT, true);
         assert_eq!(pool.blocks(), STAGING_KEPT + 1);
-        pool.reclaim(REST - 1, SPARE, true);
+        pool.reclaim(t(REST - 1), SPARE, true);
         assert_eq!(pool.blocks(), SPARE + 1);
         assert_eq!(pool.resting.len(), 1);
-        pool.reclaim(REST, 0, true);
+        pool.reclaim(t(REST), 0, true);
         assert_eq!(pool.blocks(), 1);
-        assert!(pool.resting.is_empty());
-        pool.give(held, REST);
-        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.resting.len(), 0);
+        pool.give(held, g(REST));
+        pool.reclaim(t(2 * REST), 0, true);
         assert_eq!(pool.blocks(), 0);
     }
 
@@ -831,7 +847,7 @@ mod tests {
         };
         let mut taken: Vec<Piece> = Vec::new();
         for i in 0..500u64 {
-            let (p, _, again) = pool.take(65536 * (1 + i % 7), 65536, 0, make).unwrap();
+            let (p, _, again) = pool.take(65536 * (1 + i % 7), 65536, t(0), make).unwrap();
             assert!(!again);
             assert!(taken.iter().all(|q| q.block != p.block || p.start + p.len <= q.start || q.start + q.len <= p.start));
             taken.push(p);
@@ -840,21 +856,35 @@ mod tests {
         assert!(blocks >= 2);
         // Given back at 10: not used again before 10 + REST.
         let first = taken[0];
-        pool.give(first, 10);
-        let (p, _, _) = pool.take(first.len, 65536, 10 + REST - 1, make).unwrap();
+        pool.give(first, g(10));
+        let (p, _, _) = pool.take(first.len, 65536, t(10 + REST - 1), make).unwrap();
         assert_ne!((p.block, p.start), (first.block, first.start));
-        let (q, _, again) = pool.take(first.len, 65536, 10 + REST, make).unwrap();
+        let (q, _, again) = pool.take(first.len, 65536, t(10 + REST), make).unwrap();
         assert_eq!((q.block, q.start, again), (first.block, first.start, true));
         // Everything back: the empty blocks past the spare ones go.
         for p in taken.drain(1..).chain([p, q]) {
-            pool.give(p, 20);
+            pool.give(p, g(20));
         }
-        pool.rested(20 + REST);
+        pool.rested(t(20 + REST));
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
-        assert!(pool.take(BLOCK, 65536, 30, make).is_none());
+        assert!(pool.take(BLOCK, 65536, t(30), make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE);
-        assert!(none.take(65536, 65536, 0, || None).is_none());
+        assert!(none.take(65536, 65536, t(0), || None).is_none());
+    }
+
+    #[test]
+    fn a_piece_is_used_again_once_its_fence_and_the_lag_passed() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let (first, _, _) = pool.take(65536, 65536, t(0), || Some(1)).unwrap();
+        // Given back while submission 5 was the newest begun.
+        pool.give(first, crate::fenced::Tag::at(5, 0));
+        let early = crate::fenced::Now::at(10, 20);
+        let (p, _, _) = pool.take(65536, 65536, early, || Some(2)).unwrap();
+        assert_ne!((p.block, p.start), (first.block, first.start), "the lag after 5 is 16 submissions");
+        // Long before REST: the fence decides.
+        let (q, _, again) = pool.take(65536, 65536, crate::fenced::Now::at(20, 21), || Some(3)).unwrap();
+        assert_eq!((q.block, q.start, again), (first.block, first.start, true));
     }
 
     #[test]
@@ -866,7 +896,7 @@ mod tests {
             Some(made.get())
         };
         let at = |started, finished| Ripe { started, finished, ahead: 2 };
-        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, make).unwrap().1;
+        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, t(0), ripe, make).unwrap().1;
         // Nothing runs: at once, and two are made ahead, one a time.
         assert_eq!(take(&mut pool, at(0, 0)), 1);
         assert_eq!(made.get(), 2);
@@ -882,12 +912,12 @@ mod tests {
         assert_eq!(take(&mut pool, at(7, 4)), 4);
         assert_eq!(take(&mut pool, at(7, 5)), 4);
         // A whole block's worth too.
-        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), make).unwrap().1, 5);
+        assert_eq!(pool.take_ripe(BLOCK, 65536, t(0), at(8, 7), make).unwrap().1, 5);
         // Off: the first with room, whatever its age, none ahead.
         let n = made.get();
-        assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
+        assert_eq!(pool.take(BLOCK / 2, 65536, t(0), make).unwrap().1, 6);
         assert_eq!(made.get(), n);
-        assert!(pool.take(BLOCK, 65536, 0, make).is_none());
+        assert!(pool.take(BLOCK, 65536, t(0), make).is_none());
     }
 
     /// A texture placed in a heap holds no reference to it that its count
@@ -961,7 +991,7 @@ mod tests {
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
-            lock(&STAGING).rested(u64::MAX);
+            lock(&STAGING).rested(crate::fenced::Now::at(u64::MAX, u64::MAX));
             let (_piece, _, _, data) = staging(host, 4096).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
