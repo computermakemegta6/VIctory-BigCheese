@@ -629,19 +629,72 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    let began = std::time::Instant::now();
+    let mut at = began;
+    let mut parts = [0u64; SWEEP_PARTS.len()];
+    let mut part = |i: usize| {
+        let now = std::time::Instant::now();
+        parts[i] = now.saturating_duration_since(at).as_micros() as u64;
+        at = now;
+    };
     crate::residency::refresh();
+    part(0);
     if crate::residency::tight_ram() || crate::residency::pressured() {
         crate::fenced::let_go_spare();
     }
     if crate::residency::trim_needed() || crate::residency::tight_ram() {
         crate::shadow::evict_unused();
     }
+    part(1);
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::fenced::sweep();
+    part(2);
     crate::pipeline::trim_library();
+    part(3);
     crate::shadow::let_go_idle();
+    part(4);
     crate::texture::let_go_idle();
+    part(5);
     crate::resource::let_go_idle();
+    part(6);
+    let took = began.elapsed().as_micros() as u64;
+    SWEEP_US[0].fetch_add(1, Ordering::Relaxed);
+    SWEEP_US[1].fetch_add(took, Ordering::Relaxed);
+    if took > SWEEP_US[2].fetch_max(took, Ordering::Relaxed) {
+        let (slowest, us) = parts.iter().enumerate().max_by_key(|&(_, us)| *us).map_or((0, 0), |(i, &us)| (i, us));
+        SWEEP_US[3].store((slowest as u64) << 32 | us.min(u32::MAX as u64), Ordering::Relaxed);
+    }
+}
+
+/// The parts of [`sweep`], as its line names them.
+const SWEEP_PARTS: [&str; 7] = [
+    "memory asked",
+    "spare memory and idle buffer copies let go",
+    "texture blocks and rings",
+    "pipelines",
+    "copies of title memory let go",
+    "staging let go",
+    "host copies of textures let go",
+];
+
+/// Since the last line: sweeps, their microseconds, the longest one's, and
+/// its slowest part (index << 32 | microseconds).
+static SWEEP_US: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The line of [`sweep`]s since the line before (every 5 s): a sweep runs on
+/// the submitting thread before a submission, and a frame waits for it.
+fn sweep_line() {
+    let [n, us, most, slowest] = [0, 1, 2, 3].map(|i| SWEEP_US[i].swap(0, Ordering::Relaxed));
+    if n == 0 {
+        return;
+    }
+    let part = SWEEP_PARTS.get((slowest >> 32) as usize).copied().unwrap_or("?");
+    tracing::info!(
+        "the sweep (once a second, on the submitting thread): {n} in 5 s, {:.2} ms each, the longest {:.1} ms ({part} {:.1} ms of it)",
+        us as f64 / 1e3 / n as f64,
+        most as f64 / 1e3,
+        (slowest & 0xffff_ffff) as f64 / 1e3,
+    );
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -10282,6 +10335,7 @@ impl Meter {
                         crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
                     );
                 }
+                sweep_line();
                 // Where the memory is, the card's and the PC's: release builds
                 // had no line of it, and a run on a 16 GB PC with a 16 GB card
                 // was to be brought to 8 GB of the card and 13 GB of the PC

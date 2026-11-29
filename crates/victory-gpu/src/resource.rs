@@ -2239,20 +2239,18 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    let all = textures();
+    // What the last look found ([`look_beside`]): the walks of the whole
+    // table and of every slot are made on a thread of their own, not here.
+    let looked = LOOKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .filter(|look| crate::host::now_ms().saturating_sub(look.made) <= LOOK_FRESH_MS);
+    let (by_age, slot_look) = looked.map_or((Vec::new(), None), |look| (look.by_age, look.slots));
     // With a limit, the longest idle first.
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
-        for &at in all.iter() {
-            // SAFETY: as below.
-            let r = unsafe { &*(at as *const Resource) };
-            let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
-            }
-        }
-        by_age.sort_unstable();
-    }
+    let limited = most != u64::MAX;
+    let by_age = if limited { by_age } else { Vec::new() };
+    let all = textures();
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
@@ -2274,13 +2272,19 @@ pub(crate) fn let_go_idle() {
     let most = if most == u64::MAX { crate::host::KEEP_STEP } else { most };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+    let in_table = all.range(from..).take(part).map(|&at| (at, false));
+    for (at, beside) in in_table.chain(by_age.iter().map(|&(_, at)| (at, true))) {
         if bytes >= most || began.elapsed() > LOOK {
             // (A part cut short goes on from here at the next look.)
             if part == PART {
                 FROM.store(at, Relaxed);
             }
             break;
+        }
+        // Found by the look beside, a second or so ago: the title may have
+        // released it since (it left the table before it was freed).
+        if beside && !all.contains(&at) {
+            continue;
         }
         looked += 1;
         if part == PART {
@@ -2327,10 +2331,12 @@ pub(crate) fn let_go_idle() {
     // lock taken twice by one thread waits for ever (the memory stack's
     // patch 0007: every run with the switch hung there under pressure).
     drop(all);
-    slot_evict(memory, idle_ms, IDLE_FRAMES);
+    let slot_ask = slot_evict(memory, idle_ms, IDLE_FRAMES, slot_look);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    // What the next look is to find, for the next sweep.
+    look_beside(limited.then_some((idle_ms, IDLE_FRAMES)), slot_ask);
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2463,11 +2469,15 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
 /// the copy is taken under its lock if still idle and held by no list;
 /// else the slots are made again before the next submission. A draw that
 /// reads a slot makes the copy again from title memory ([`hosted`]).
+///
+/// The textures and the slots that show them come from the look of the
+/// second before ([`look_beside`]); what it asks the next look to find is
+/// returned (`None`: no look of slots is needed).
 #[cfg(windows)]
-fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, looked: Option<SlotLook>) -> Option<SlotAsk> {
     use std::sync::atomic::Ordering::Relaxed;
     let (Some((high, low, cap)), Some([budget, used, ..])) = (slot_evict_settings(), video) else {
-        return;
+        return None;
     };
     let used = textures_first_used(budget, used);
     // Frames by time, a point a sweep, two minutes of them at most: what
@@ -2479,7 +2489,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     // Once a second at most (the sweep runs before every submission).
     let last = LAST.load(Relaxed);
     if last != 0 && now_ms.saturating_sub(last) < 1000 {
-        return;
+        return None;
     }
     LAST.store(now_ms, Relaxed);
     let frame = crate::frame::current();
@@ -2497,41 +2507,23 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     SLOT_STATE[0].store(u64::from(on), Relaxed);
     // Not yet a frame `idle_ms` back: nothing is known idle by its slots.
     let (Some(cutoff), true) = (cutoff, need > 0) else {
-        return;
+        return None;
     };
-    let mut copies = Vec::new();
-    let mut raws = std::collections::HashMap::new();
-    for &at in textures().iter() {
-        // SAFETY: a texture leaves the table before it is freed, under the
-        // table's lock, held here.
-        let r = unsafe { &*(at as *const Resource) };
-        if !fills(&r.desc) || crate::texture::host_wrote(at) {
-            continue;
-        }
-        let back = r.host.slot_returned.load(Relaxed);
-        if back != 0 && !crate::host::long_ago(back, PROTECT_MS, 0) {
-            continue;
-        }
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((host, _)) = made.as_ref() {
-            let stamp = r.host.used.load(Relaxed);
-            if crate::host::long_ago(stamp, idle_ms, frames) && std::sync::Arc::strong_count(host) == 1 {
-                copies.push((at, stamp & 0xffff_ffff, host.bytes));
-                raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
-            }
-        }
-    }
-    if copies.is_empty() {
-        return;
-    }
-    let (slots, kept, blocked) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
-    SLOT_STATE[3].store(raws.len() as u64, Relaxed);
+    let ask = Some(SlotAsk { frame, cutoff, idle_ms, frames });
+    // The look of the second before; the first second over the line has
+    // none, and lets nothing go.
+    let Some(SlotLook { copies, slots, kept, blocked, raws }) = looked else {
+        return ask;
+    };
+    SLOT_STATE[3].store(raws, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);
-    copies.retain(|&(at, ..)| slots.contains_key(&at));
+    if copies.is_empty() {
+        return ask;
+    }
     let (mut n, mut bytes) = (0u64, 0u64);
-    // Held again while textures go (as `let_go_idle` holds it): a texture
-    // the title released since the look above has left it.
+    // Held while textures go (as `let_go_idle` holds it): a texture the
+    // title released since the look has left it.
     let table = textures();
     let began = std::time::Instant::now();
     for at in oldest_covering(copies, need) {
@@ -2544,7 +2536,21 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         }
         // SAFETY: in the table, whose lock is held.
         let r = unsafe { &*(at as *const Resource) };
-        let reset = crate::descriptor::evict_slots(at, &slots[&at]);
+        // The look was made a second or so ago: what may have changed since
+        // is looked at again before its slots go (the rest under its lock
+        // below). One used since keeps its slots.
+        let back = r.host.slot_returned.load(Relaxed);
+        if !fills(&r.desc)
+            || crate::texture::host_wrote(at)
+            || (back != 0 && !crate::host::long_ago(back, PROTECT_MS, 0))
+            || !crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames)
+        {
+            continue;
+        }
+        let Some(shown) = slots.get(&at) else {
+            continue;
+        };
+        let reset = crate::descriptor::evict_slots(at, shown);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -2591,6 +2597,127 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
                 SLOT_EVICT[4].load(Relaxed),
             );
         }
+    }
+    ask
+}
+
+/// What [`slot_evict`] asks the next look to find: the frame it was asked
+/// at, the frame a draw's table must have shown a slot after for it to
+/// count as seen, and the idle time and frames of a texture let go.
+#[cfg(windows)]
+struct SlotAsk {
+    frame: u64,
+    cutoff: u64,
+    idle_ms: u64,
+    frames: u64,
+}
+
+/// What a look found for [`slot_evict`]: the idle host copies that only
+/// slots it may let go show (title texture, last use, bytes), those slots
+/// by title texture, how many were kept as seen by a table, how many were
+/// blocked by other slots, and how many idle copies there were.
+#[cfg(windows)]
+struct SlotLook {
+    copies: Vec<(usize, u64, u64)>,
+    slots: std::collections::HashMap<usize, Vec<(usize, u32)>>,
+    kept: u64,
+    blocked: u64,
+    raws: u64,
+}
+
+/// A look over the table of textures and every slot of the shader heaps,
+/// made on a thread of its own ([`look_beside`]) and taken by the next sweep.
+#[cfg(windows)]
+struct Look {
+    /// When it was made ([`crate::host::now_ms`]).
+    made: u64,
+    /// For [`let_go_idle`] over its limit: (last use, title texture) of the
+    /// idle ones, the longest idle first.
+    by_age: Vec<(u64, usize)>,
+    slots: Option<SlotLook>,
+}
+
+#[cfg(windows)]
+static LOOKED: std::sync::Mutex<Option<Look>> = std::sync::Mutex::new(None);
+
+/// A look older than this is not used: the next sweep asks for another.
+#[cfg(windows)]
+const LOOK_FRESH_MS: u64 = 5_000;
+
+/// The walks that [`let_go_idle`] and [`slot_evict`] made on the submitting
+/// thread before a submission, now made on a thread of their own for the
+/// next sweep: over the table of textures (some 100,000 in a play) and,
+/// for `slots`, over every slot of the shader heaps (a million and more,
+/// each under its lock). Once the card was over 80 % of its budget, a sweep
+/// took 40 to 184 ms every second there, a frame dropped each time (test 3
+/// of 29 Nov 2026, in new places). `age`: the idle time and frames of the
+/// textures for `by_age` (`None`: not wanted).
+///
+/// What a look found may change before the sweep lets it go, and the
+/// sweep looks at each again: whether it is still in the table, idle,
+/// held by nothing else, and what its slots are now
+/// (`crate::descriptor::evict_slots`). A slot made since the look shows a
+/// texture that was used since, which is then not idle.
+#[cfg(windows)]
+fn look_beside(age: Option<(u64, u64)>, slots: Option<SlotAsk>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if (age.is_none() && slots.is_none()) || LOOKING.swap(true, Relaxed) {
+        return;
+    }
+    let look = move || {
+        let mut by_age: Vec<(u64, usize)> = Vec::new();
+        let mut copies = Vec::new();
+        let mut raws = std::collections::HashMap::new();
+        for &at in textures().iter() {
+            // SAFETY: a texture leaves the table before it is freed, under
+            // the table's lock, held here.
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc) {
+                continue;
+            }
+            let used = r.host.used.load(Relaxed);
+            if let Some((idle_ms, frames)) = age
+                && used != 0
+                && crate::host::long_ago(used, idle_ms, frames)
+            {
+                by_age.push((used & 0xffff_ffff, at));
+            }
+            let Some(ask) = &slots else {
+                continue;
+            };
+            // (The stamp first: most were used lately, and need no lock.)
+            let back = r.host.slot_returned.load(Relaxed);
+            if !crate::host::long_ago(used, ask.idle_ms, ask.frames)
+                || (back != 0 && !crate::host::long_ago(back, PROTECT_MS, 0))
+                || crate::texture::host_wrote(at)
+            {
+                continue;
+            }
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((host, _)) = made.as_ref() {
+                let stamp = r.host.used.load(Relaxed);
+                if crate::host::long_ago(stamp, ask.idle_ms, ask.frames) && std::sync::Arc::strong_count(host) == 1 {
+                    copies.push((at, stamp & 0xffff_ffff, host.bytes));
+                    raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
+                }
+            }
+        }
+        by_age.sort_unstable();
+        let slots = slots.map(|ask| {
+            let raws_n = raws.len() as u64;
+            if copies.is_empty() {
+                return SlotLook { copies, slots: std::collections::HashMap::new(), kept: 0, blocked: 0, raws: raws_n };
+            }
+            let (slots, kept, blocked) = crate::descriptor::evictable_slots(&raws, ask.frame, ask.cutoff);
+            copies.retain(|&(at, ..)| slots.contains_key(&at));
+            SlotLook { copies, slots, kept, blocked, raws: raws_n }
+        });
+        *LOOKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Look { made: crate::host::now_ms(), by_age, slots });
+        LOOKING.store(false, Relaxed);
+    };
+    if std::thread::Builder::new().name("texture look".into()).spawn(look).is_err() {
+        LOOKING.store(false, Relaxed);
     }
 }
 
