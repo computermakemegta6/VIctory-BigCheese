@@ -94,36 +94,60 @@ done and measured.
    triangle opaque), so nothing the walk accepts lies before the host's
    nearest hit. A ray's t is the same in a bottom level's space (the
    instance's map is affine), so one floor serves the whole walk.
-   - **The table** (`SLOT_SCENES`, a root SRV): dword 0 is the count (at
-     most `SCENES_MAX`). Entries of four dwords start at byte 16: base
-     (two dwords), size in bytes, and the heap slot of the host top
-     level's view, with `SCENE_COMPLETE` set once every bottom level it
-     reaches has a host structure. A node test inside an entry is a top
-     level's. A node test outside every entry is taken for a bottom level
-     and keeps the last floor.
-   - **The per-thread state**: an internal global of nine dwords. It holds
-     the ray (origin, direction, extent), the entry and the floor. The
-     state is new when the ray, the entry, or a longer extent tells a new
-     ray. An incomplete entry gives floor 0, as an unguided walk.
-   - **Tests**: `emit/intersect_tests.rs`. The guided program validates
-     with its table and tier 1.1. With an empty table or an incomplete
-     entry, every node test of the reference set gives what it gave
-     (card and WARP). With a host top level of one triangle in front of a
-     box node of four boxes, it drops exactly the boxes before the hit,
-     both ways along the ray, and drops all of them on a miss or a short
-     extent (`a_guided_node_test_skips_the_boxes_before_the_hosts_nearest_
-     hit_on_the_card`, RX 9060 XT and WARP).
+   - **The table** (`SLOT_SCENES`, a root SRV):
+     - dword 0: the number of top levels (at most `SCENES_MAX`);
+     - dword 1: the number of bottom levels;
+     - from byte 16, a top-level entry of four dwords each: base (two
+       dwords), size in bytes, and the heap slot of the host top level's
+       view, with `SCENE_COMPLETE` set once every bottom level it reaches
+       has a host structure;
+     - from byte `SCENE_BOTTOMS` (272), the bottom levels of every listed
+       top level, sorted by base, none over another: base (two dwords),
+       size in bytes, one unused dword.
+
+     How a node test is classed:
+     - inside a top-level entry: a top-level test, as above;
+     - inside a listed bottom level: a bottom-level test, which keeps the
+       last floor;
+     - in neither: the ray is in a top level the host has not listed, so
+       the state starts over (floor 0, no entry), and the next test in a
+       listed top level traces again.
+
+     A bottom level is found by halving the sorted list. The last one
+     found is kept in the state, so the rest of that bottom walk costs one
+     compare.
+   - **The per-thread state**: an internal global of twelve dwords. It
+     holds the ray (origin, direction, extent), the entry, the floor and
+     the last bottom level found (base and size). The state is new when
+     the ray, the entry, or a longer extent tells a new ray. An incomplete
+     entry gives floor 0, as an unguided walk.
+   - **Tests**: `emit/intersect_tests.rs`, all on the RX 9060 XT and WARP.
+     - The guided program validates with its table and tier 1.1.
+     - With an empty table or an incomplete entry, every node test of the
+       reference set gives what it gave.
+     - With a host top level of one triangle in front of a box node of
+       four boxes, it drops exactly the boxes before the hit, both ways
+       along the ray. It drops all of them on a miss or a short extent
+       (`a_guided_node_test_skips_the_boxes_before_the_hosts_nearest_
+       hit_on_the_card`).
+     - Two node tests a thread (`a_guided_walk_keeps_its_floor_in_a_
+       listed_bottom_level_and_starts_over_in_an_unlisted_top_level`), in
+       a listed top level, a listed bottom level between two decoys and
+       an unlisted top level:
+       - a bottom level after the top level keeps the floor;
+       - an unlisted top level after the listed one starts over;
+       - a bottom level before any trace keeps floor 0;
+       - the same ray in the listed top level after an unlisted one traces
+         again.
+
+       With the start-over taken out, the second case fails.
    - **Not yet: the host side.** The host still needs to:
-     - bind the table at trace dispatches;
+     - bind the table at trace dispatches, with every listed top level's
+       bottom levels (`Scene` knows them: base and header dword 1);
      - put each `dxr::scene::Scene`'s top level in the view heap;
      - run a `Scene` a frame for each top level;
      - key the shader cache on `guided_walks()`;
      - turn guidance on.
-   - **The open problem: which top levels.** The title never names them,
-     and a top level missing from the table is taken for a bottom level:
-     a thread that walked a listed top level and then a ray in an unlisted
-     one would keep a floor that is not that ray's. So the table must list
-     every top level the dispatch's programs walk, or none.
    - **Where the top level's address comes from** (read from the 14
      saved programs of rt-1129, `rt-shaders-1129/*.sp3.txt`): each top
      walk starts from a four-dword *view* the program loads. The address
@@ -132,34 +156,32 @@ done and measured.
      `dxr::Structure` has it). The two node-test forms use it this way:
      - **32-bit form** (`image_bvh_intersect_ray`, e.g. the laser
        program): the node test's descriptor dword 0 is the address >> 8,
-       and the pointer counts from it.
-     - **64-bit form** (`image_bvh64_intersect_ray`): the descriptor is
-       the whole address space (base 0), and the pointer is address / 8
-       plus the root.
+       and the pointer counts from it. The top and bottom walks are two
+       loops with a node test each.
+     - **64-bit form** (`image_bvh64_intersect_ray`, 8 of the 14): the
+       descriptor is the whole address space (base 0), and the pointer is
+       address / 8 plus the root. One loop and one node test serve both
+       levels: the instance's matrix (node bytes 64-111) is read inside
+       the same loop. So a node test cannot be marked top or bottom when
+       it is translated, which is why the class is found at run time,
+       from the table.
 
      In 10 of the 14 programs, that view comes from the program's
      resource table (`s_load_dwordx4` at table offsets 0x20, 0x40, 0x60,
      0x80, 0xa0 or 0x180), so it is a title view the host translates. In 2
      programs it is read from a constant buffer (`s_buffer_load_dwordx4`,
      offsets 0x28 and 0x110). In 2 programs a quick look did not settle
-     it. A bottom walk's base instead comes from the instance node it
-     passed (dwords 12-15, read from title memory inside the walk loop).
-     Two things follow:
-     - **The translator can tell the two kinds of node test apart.** Each
-       node test can be marked top or bottom by where its pointer or
-       descriptor comes from: a view or constant loaded once before the
-       loop (top), or an instance node read in the loop (bottom). Then a
-       top test outside every table entry gives floor 0 and a fresh
-       state, instead of being taken for a bottom level. That closes the
-       stale-floor hole, so the table no longer has to be complete.
-     - **The host can learn the top levels.** It can do this from the
-       views the trace programs read addresses from (`VIEW_ADDRESSES`),
-       or, to cover the constant-buffer cases, from a report the guided
-       test writes. A top test whose structure is not in the table can
-       append the address it started from to a small buffer, which the
-       host reads back by fence and starts a `Scene` for. A candidate
-       that is not a top level shows itself: a top-mode flatten finds no
-       instances, or finds triangles (`Left::other`).
+     it. A bottom walk's base comes from the instance node it passed
+     (dwords 12-15).
+
+     **How the host can learn the top levels**: from the views the trace
+     programs read addresses from (`VIEW_ADDRESSES`). To cover the
+     constant-buffer cases, a test that starts over could also report the
+     address to a small buffer, which the host reads back by fence and
+     starts a `Scene` for. A candidate that is not a top level shows
+     itself: a top-mode flatten finds no instances, or finds triangles
+     (`Left::other`). The table no longer has to be complete to be safe.
+     A top level it leaves out is walked unguided.
    - **Known gap:** a structure the title has written over (see Open
      questions) is as broken in the host's copy. The superset holds only
      for what the host could flatten; a triangle it left out could make

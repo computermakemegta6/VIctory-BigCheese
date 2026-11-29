@@ -1043,3 +1043,168 @@ fn a_guided_node_test_skips_the_boxes_before_the_hosts_nearest_hit_on_the_card()
     }
     assert!(ran > 0, "no device ran the guided program");
 }
+
+/// [`program`]'s 64-bit form with the title's descriptor, twice a thread:
+/// two records of [`RECORD`] bytes a thread, the second test's result
+/// after the first's (32 bytes a thread), so a guided walk's state goes
+/// from one node test to the next.
+fn program_twice() -> Vec<u32> {
+    let mut w = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x3428_0087, // v_lshlrev_b32 v20, 7, v0
+        0x342A_0085, // v_lshlrev_b32 v21, 5, v0
+        0xBE98_0380, // s_mov_b32 s24, 0
+        0xBE99_0B81, // s_brev_b32 s25, 1
+        0xBE9A_03C1, // s_mov_b32 s26, -1
+        0xBE9B_03FF,
+        0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+    ];
+    for test in 0..2u32 {
+        let at = 64 * test;
+        w.extend([
+            0xE038_1000 | at,
+            0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen offset:at
+            0xE038_1010 | at,
+            0x8002_0514, // ... v[5:8] offset:at+16
+            0xE038_1020 | at,
+            0x8002_0914, // ... v[9:12] offset:at+32
+            0xE030_1030 | at,
+            0x8002_1114, // buffer_load_dword v17, ... offset:at+48
+        ]);
+        for k in 0..4u32 {
+            w.push(0x7E00_0200 | (13 + k) << 17 | (0x81 + k));
+        }
+        w.extend([
+            0xBE94_037E, // s_mov_b32 s20, exec_lo
+            0x7DAA_2280, // v_cmpx_ne_u32 exec_lo, 0, v17
+            // image_bvh64_intersect_ray v[13:16], [v1 .. v12], s[24:27]
+            0xF19C_9F07,
+            0x0006_0D01,
+            0x0504_0302,
+            0x0908_0706,
+            0x000C_0B0A,
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0xE078_1000 | (16 * test),
+            0x8003_0D15, // buffer_store_dwordx4 v[13:16], v21, s[12:15], 0 offen offset:16*test
+        ]);
+    }
+    w.push(0xBF81_0000); // s_endpgm
+    w
+}
+
+#[test]
+fn a_guided_walk_keeps_its_floor_in_a_listed_bottom_level_and_starts_over_in_an_unlisted_top_level() {
+    let _memory = Memory::at(BASE);
+    let _guided = Guided::new(true);
+    let (shader, res) = build_compute_shader(&native(&program_twice())).expect("the guided program lowers");
+    assert_eq!(res.bvh.len(), 2);
+    // Three box nodes of the same four boxes along z: a listed top level,
+    // a listed bottom level and an unlisted top level. One host triangle
+    // at z = 6 in the listed top level.
+    let along = |z: f32| [-1.0, -1.0, z, 1.0, 1.0, z + 1.0];
+    let boxes = [along(1.0), along(4.0), along(8.0), along(12.0)];
+    let ids = [0x105, 0x20c, 0x304, 0x400];
+    let mut s = Scene::new();
+    let (top, bottom, unlisted) = (
+        s.add(nodes::box32(ids, boxes), 32),
+        s.add(nodes::box32(ids, boxes), 32),
+        s.add(nodes::box32(ids, boxes), 32),
+    );
+    let triangles = [[[-0.5, -0.5, 6.0], [0.5, -0.5, 6.0], [0.0, 0.5, 6.0]]];
+    let records = 2 * THREADS * RECORD;
+    let nodes_at = BASE + u64::from(records);
+    let at = |n: usize| nodes_at + 4 * s.starts[n] as u64;
+    let mut table = vec![0u32; (super::SCENE_BOTTOMS / 4) as usize];
+    table[0] = 1;
+    table[4..8].copy_from_slice(&[at(top) as u32, (at(top) >> 32) as u32, 128, 2 | super::SCENE_COMPLETE]);
+    // The bottom level between two others, so the search halves.
+    let bottoms = [(BASE - 0x1000, 0x100), (at(bottom), 128), (BASE + 0x10_0000, 0x100)];
+    table[1] = bottoms.len() as u32;
+    for (base, size) in bottoms {
+        table.extend([base as u32, (base >> 32) as u32, size, 0]);
+    }
+    let off = [f32::NAN; 6];
+    let kept = |on: [bool; 4]| -> [u32; 28] {
+        nodes::box32(ids, std::array::from_fn(|k| if on[k] { boxes[k] } else { off }))
+    };
+    let world = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
+    let moved = Ray::new([0.25, 0.0, 0.0], [0.0, 0.0, 1.0], 100.0);
+    let (all, past) = ([true; 4], [false, false, true, true]);
+    // Per thread: two node tests and what each keeps.
+    let cases: Vec<[(usize, Ray, [bool; 4]); 2]> = vec![
+        // The top level, then its bottom level: the floor holds there.
+        [(top, world, past), (bottom, moved, past)],
+        // The top level, then an unlisted one: it starts over.
+        [(top, world, past), (unlisted, world, all)],
+        // A bottom level before any trace, then the top level.
+        [(bottom, moved, all), (top, world, past)],
+        // An unlisted top level, then the listed one with the same ray.
+        [(unlisted, world, all), (top, world, past)],
+    ];
+    let mut data = vec![0u32; (records / 4) as usize];
+    for (t, case) in cases.iter().enumerate() {
+        for (k, (n, ray, _)) in case.iter().enumerate() {
+            let r = &mut data[(2 * t + k) * (RECORD / 4) as usize..][..13];
+            let pointer = (nodes_at >> 3) + u64::from(s.pointer(*n, 5));
+            (r[0], r[1]) = (pointer as u32, (pointer >> 32) as u32);
+            r[2] = ray.extent.to_bits();
+            for a in 0..3 {
+                r[3 + a] = ray.origin[a].to_bits();
+                r[6 + a] = ray.direction[a].to_bits();
+                r[9 + a] = ray.inverse[a].to_bits();
+            }
+            r[12] = 1;
+        }
+    }
+    data.extend(&s.words);
+    let want: Vec<[u32; 4]> = cases
+        .iter()
+        .flatten()
+        .map(|(_, ray, on)| bvh::intersect(&kept(*on), 5, ray, true))
+        .collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = match host.compute_pipeline(&shader) {
+            Ok(made) => made,
+            Err(e) => {
+                eprintln!("{label}: no pipeline for the guided program ({e}); skipped");
+                continue;
+            }
+        };
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(vec![0; 5])),
+                        (1, Root::View { srv: true, data: table.clone() }),
+                    ],
+                    views: &[
+                        View::Buffer { data: &data, stride: Stride::Raw },
+                        View::RawUav(8 * THREADS),
+                        View::Structure(&triangles),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(&out[0][4 * i..4 * i + 4], w, "{label}, thread {}, test {}", i / 2, i % 2);
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no device ran the guided program");
+}

@@ -68,7 +68,8 @@ pub const SLOT_FAULTS: u8 = 253;
 /// The DXR 1.1 port's guided walks (`docs/dxr11-port.md`, piece 4): the
 /// root SRV `t<SLOT_SCENES>` in [`ROOT_CBV_SPACE`] lists the host top
 /// levels made from the title's: dword 0 how many (at most
-/// [`SCENES_MAX`]), then from byte 16 an entry of four dwords each: the
+/// [`SCENES_MAX`]), dword 1 how many bottom levels follow from byte
+/// [`SCENE_BOTTOMS`], then from byte 16 an entry of four dwords each: the
 /// title top level's address (low, high), its size in bytes, and the view
 /// heap slot of the host top level's view, with [`SCENE_COMPLETE`] when
 /// every instance's bottom level is in it. A node test of a node inside one
@@ -78,6 +79,12 @@ pub const SLOT_FAULTS: u8 = 253;
 pub const SLOT_SCENES: u8 = 252;
 /// Entries of the [`SLOT_SCENES`] table a program looks at, at most.
 pub const SCENES_MAX: u32 = 16;
+/// Where the [`SLOT_SCENES`] table's bottom levels start, in bytes: every
+/// bottom level of every top level listed, sorted by address, none over
+/// another, four dwords each (address low, high, size in bytes, unused).
+/// A node test in none of the top levels and none of these starts over:
+/// floor 0 until the next trace (a top level the host has not listed).
+pub const SCENE_BOTTOMS: u32 = 16 + 16 * SCENES_MAX;
 /// In a [`SLOT_SCENES`] entry's slot dword: the host top level holds every
 /// instance (its walk may be guided).
 pub const SCENE_COMPLETE: u32 = 1 << 31;

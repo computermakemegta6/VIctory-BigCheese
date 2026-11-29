@@ -58,9 +58,11 @@ fn guided() -> bool {
 
 /// Dwords of the guided walks' per-thread state: the ray last traced
 /// through a host top level (origin and direction bits), the extent it was
-/// traced to, which entry of [`SLOT_SCENES`] (all ones: none yet), and the
-/// floor it gave.
-const STATE: u32 = 9;
+/// traced to, which entry of [`SLOT_SCENES`] (all ones: none yet), the
+/// floor it gave, and the bottom level the last node test outside the top
+/// levels was in (address low, high and size; size 0: none).
+const STATE: u32 = 12;
+const STATE_BOTTOM: u32 = 9;
 const STATE_EXTENT: u32 = 6;
 const STATE_SCENE: u32 = 7;
 const STATE_FLOOR: u32 = 8;
@@ -423,10 +425,11 @@ impl<'a> Lower<'a> {
     /// a little short of the nearest hit (none: infinity, every box left
     /// out). The title's walk can accept no triangle before it, so a box the
     /// ray leaves before it holds nothing the walk would keep; the title's
-    /// own code still finds and takes the hit from its own nodes. A node
-    /// elsewhere (a bottom level, the ray moved into its instance; the
-    /// parameter along the ray is the same there) takes the floor of the
-    /// last trace. A host top level not holding every instance yet gives a
+    /// own code still finds and takes the hit from its own nodes. A node in
+    /// one of the table's bottom levels (the ray moved into its instance;
+    /// the parameter along the ray is the same there) takes the floor of
+    /// the last trace; a node in none starts the state over
+    /// ([`Lower::bvh_bottom`]). A host top level not holding every instance yet gives a
     /// floor of 0, the walk as it was.
     fn bvh_floor(&mut self, low: V, high: V, ray: &Ray) -> V {
         use crate::emit::shader::{SCENE_COMPLETE, SCENES_MAX, SLOT_SCENES, ray_query};
@@ -478,7 +481,8 @@ impl<'a> Lower<'a> {
             self.s.m.new_block(),
         );
         let is_top = self.s.m.cmp(after, pred::NE, found, none);
-        self.s.m.terminate(after, Term::CondBr(is_top, top, join));
+        let elsewhere = self.s.m.new_block();
+        self.s.m.terminate(after, Term::CondBr(is_top, top, elsewhere));
         self.cur = top;
         let key: Vec<V> = ray
             .origin
@@ -553,11 +557,96 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
 
+        self.bvh_bottom(elsewhere, join, scenes, address);
+
         // The floor of the last trace (0 before any).
         self.cur = join;
         let p = self.state_at(join, STATE_FLOOR);
         let floor = self.s.m.load(join, p);
         self.as_float(floor)
+    }
+
+    /// [`Lower::bvh_floor`] for a node in none of the host's top levels,
+    /// from `block` to `join`: in the bottom level of the last such node
+    /// test, or one found in the table's sorted bottom levels
+    /// ([`crate::emit::shader::SCENE_BOTTOMS`]), it keeps the floor; in
+    /// none, the ray is in a top level the host has not listed, and the
+    /// state starts over (floor 0, no scene: the next node test in a listed
+    /// one traces again).
+    fn bvh_bottom(&mut self, block: usize, join: usize, scenes: V, address: V) {
+        use crate::emit::shader::SCENE_BOTTOMS;
+        let i32t = self.s.t.i32;
+        let zero = self.s.m.i32(0);
+        let mut last = Vec::new();
+        for k in 0..3 {
+            let p = self.state_at(block, STATE_BOTTOM + k);
+            last.push(self.s.m.load(block, p));
+        }
+        self.cur = block;
+        let base = self.join64(last[0], last[1]);
+        let size = self.join64(last[2], zero);
+        let into = self.s.m.bin(block, Bin::Sub, address, base);
+        let inside = self.s.m.cmp(block, pred::IULT, into, size);
+        let (pre, head, body, done, keep, over) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s.m.terminate(block, Term::CondBr(inside, join, pre));
+
+        // The first bottom level past the address, by halves.
+        let one = self.s.m.i32(1);
+        let k4 = self.s.m.i32(4);
+        let count = self.table_dwords(pre, scenes, k4, 1)[0];
+        self.s.m.terminate(pre, Term::Br(head));
+        let lo = self.s.m.phi(head, i32t);
+        let hi = self.s.m.phi(head, i32t);
+        let more = self.s.m.cmp(head, pred::IULT, lo, hi);
+        self.s.m.terminate(head, Term::CondBr(more, body, done));
+        let (k16, first) = (self.s.m.i32(16), self.s.m.i32(SCENE_BOTTOMS));
+        let mid = self.s.m.bin(body, Bin::Add, lo, hi);
+        let mid = self.s.m.bin(body, Bin::LShr, mid, one);
+        let byte = self.s.m.bin(body, Bin::Mul, mid, k16);
+        let byte = self.s.m.bin(body, Bin::Add, byte, first);
+        let e = self.table_dwords(body, scenes, byte, 2);
+        self.cur = body;
+        let base = self.join64(e[0], e[1]);
+        let below = self.s.m.cmp(body, pred::IULE, base, address);
+        let past = self.s.m.bin(body, Bin::Add, mid, one);
+        let lo_next = self.s.m.select(body, below, past, lo);
+        let hi_next = self.s.m.select(body, below, hi, mid);
+        self.s.m.terminate(body, Term::Br(head));
+        self.s.m.set_phi(lo, vec![(zero, pre), (lo_next, body)]);
+        self.s.m.set_phi(hi, vec![(count, pre), (hi_next, body)]);
+
+        // The one before it holds the node, or none does.
+        let any = self.s.m.cmp(done, pred::NE, lo, zero);
+        let before = self.s.m.bin(done, Bin::Sub, lo, one);
+        let before = self.s.m.select(done, any, before, zero);
+        let byte = self.s.m.bin(done, Bin::Mul, before, k16);
+        let byte = self.s.m.bin(done, Bin::Add, byte, first);
+        let e = self.table_dwords(done, scenes, byte, 3);
+        self.cur = done;
+        let base = self.join64(e[0], e[1]);
+        let size = self.join64(e[2], zero);
+        let into = self.s.m.bin(done, Bin::Sub, address, base);
+        let inside = self.s.m.cmp(done, pred::IULT, into, size);
+        let found = self.s.m.bin(done, Bin::And, any, inside);
+        self.s.m.terminate(done, Term::CondBr(found, keep, over));
+        for (k, &v) in e.iter().enumerate() {
+            let p = self.state_at(keep, STATE_BOTTOM + k as u32);
+            self.s.m.store(keep, p, v);
+        }
+        self.s.m.terminate(keep, Term::Br(join));
+        let none = self.s.m.i32(u32::MAX);
+        for (k, v) in [(STATE_SCENE, none), (STATE_FLOOR, zero)] {
+            let p = self.state_at(over, k);
+            self.s.m.store(over, p, v);
+        }
+        self.s.m.terminate(over, Term::Br(join));
     }
 
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
