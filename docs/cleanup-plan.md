@@ -63,7 +63,7 @@ deleting the old branch and the doc paragraph that explains it.
 Whole files or large blocks, never run by a player:
 - `host/upq.rs` (`UP_QUEUE`, copy-queue upload, 230 lines)
 - `host/fetchguard.rs` + `host/torn.rs` (`FETCH_GUARD`, `FETCH_CHECK`, 520 lines)
-- `host/rec.rs` (`JOIN_BARRIERS`, 135 lines)
+- `host/rec.rs` (`JOIN_BARRIERS`, 135 lines): deleted on 30 Nov
 - `host/spans.rs` (`CARD_SPANS` timing, 232 lines) and `host/upcheck.rs`
   (`UPCOPY_CHECK`, 1,291 lines, a check): both deleted on 30 Nov (the user asked for a
   smaller code base)
