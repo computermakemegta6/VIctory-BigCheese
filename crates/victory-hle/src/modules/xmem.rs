@@ -1232,11 +1232,10 @@ pub(crate) fn lift_thread() {
     }
 }
 
-/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
-/// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
+/// Renderer port 1 (the GPU side's half is `victory_gpu`'s `port`): off, as
+/// every launcher had it (`VICTORY_PORT_CONSTANTS=0`), for xmem's part, [`arrange`].
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
-    *ON
+    false
 }
 
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:

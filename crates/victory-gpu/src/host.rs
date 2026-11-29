@@ -3108,7 +3108,7 @@ mod relay_tests {
 }
 
 /// The most host lists in the air before the flights are settled
-/// (`VICTORY_LATE_WAIT_LISTS`, 256; `=128` is the value before: with the
+/// (256; it was `VICTORY_LATE_WAIT_LISTS`; 128 before: with the
 /// relay it stopped the submitting thread twice a frame for 92-103 ms in
 /// all while the card stood idle 64-113 ms a frame, runs 158, 159 and 162;
 /// 32 settled the flights three times a
@@ -3118,10 +3118,7 @@ mod relay_tests {
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before (run 45).
 fn late_most() -> usize {
-    static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
-    })
+    256
 }
 
 /// Whether a submission with bottom-of-pipe writes may fly
@@ -3606,8 +3603,8 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 }
 
 /// How many parts of submissions, and lists, the line's thread gives to the
-/// host as one (`VICTORY_JOIN_PARTS=<n>`; off by default, 1; `VICTORY_JOIN_LISTS`,
-/// 48).
+/// host as one (8 parts, every launcher's `VICTORY_JOIN_PARTS`;
+/// `VICTORY_JOIN_LISTS`, 48).
 ///
 /// The idea is fxceless/victory-fork's, commit 39731795 (GPL-3.0-or-later, as
 /// this): the title's lists wait for memory values, which cuts a frame into
@@ -3627,12 +3624,8 @@ pub(crate) fn joins() -> (usize, usize) {
 fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
-        return (if on { 8 } else { 1 }, lists);
-    }
-    (parts, lists)
+    // Eight parts (every launcher's `VICTORY_JOIN_PARTS`; 1 before).
+    *MOST.get_or_init(|| (8, of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)))
 }
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes

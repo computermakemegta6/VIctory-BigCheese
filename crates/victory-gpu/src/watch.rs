@@ -469,9 +469,9 @@ pub(crate) fn port_journal() -> bool {
     if PORT_JOURNAL_IN_TEST.get() {
         return true;
     }
-    // Read here: the switch of renderer port #7.
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_JOURNAL").is_ok_and(|v| v.trim() == "1"))
+    // Renderer port #7: on but in the crate's tests (it was
+    // `VICTORY_PORT_JOURNAL=1`, every launcher's).
+    !cfg!(test)
 }
 
 #[cfg(test)]
@@ -1532,9 +1532,9 @@ pub(crate) fn port_guard() -> bool {
     if PORT_GUARD_IN_TEST.get() {
         return true;
     }
-    // Read here: the switch of renderer port #6.
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_GUARD").is_ok_and(|v| v.trim() == "1"))
+    // Renderer port #6: on but in the crate's tests (it was
+    // `VICTORY_PORT_GUARD=1`, every launcher's).
+    !cfg!(test)
 }
 
 /// With renderer port #6: whether a submission's look at which refreshes

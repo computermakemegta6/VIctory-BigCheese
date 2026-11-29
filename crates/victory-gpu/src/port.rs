@@ -68,29 +68,19 @@ const LOW: u64 = 1 << 32;
 /// while the heap stands.
 const MOST: u64 = 512 << 20;
 
-/// `VICTORY_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
-/// and windows of title memory in the title's 32-bit graphics memory, view
-/// memory that is one stretch of a section, used in place); unset or
-/// anything else: off, everything as before.
+/// Renderer port #1 (title buffers and windows of title memory used in place
+/// through a heap of ours): off. Every launcher set `VICTORY_PORT_CONSTANTS=0`
+/// (some textures went black and the card held 1.2-1.5 GB more with it on),
+/// which turned it off over `VICTORY_PORT_ALL=1`.
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Read once, here: the switch of renderer port #1.
-    // `VICTORY_PORT_CONSTANTS=0` turns it off even with `VICTORY_PORT_ALL=1`
-    // (the launchers set both: the port stayed on, 860-1,065 MB of regions in
-    // runs n4b..t1128-2117, with the black textures it brings).
-    *ON.get_or_init(|| match std::env::var("VICTORY_PORT_CONSTANTS").as_deref().map(str::trim) {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => all(),
-    })
+    false
 }
 
-/// `VICTORY_PORT_ALL=1`: renderer port #1 for all of the title's memory
-/// that is one stretch of a section, not only its 32-bit graphics memory
-/// (turns the port on by itself).
+/// Renderer port #1 for all of the title's memory that is one stretch of a
+/// section, not only its 32-bit graphics memory (every launcher's
+/// `VICTORY_PORT_ALL=1`).
 fn all() -> bool {
-    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ALL.get_or_init(|| std::env::var("VICTORY_PORT_ALL").is_ok_and(|v| v.trim() == "1"))
+    true
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
