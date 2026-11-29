@@ -139,7 +139,42 @@ Most likely causes of blurry / black textures, in order:
    these have both an old and a new version running checks for each other
    (e.g. `PORT_GUARD`, `PORT_JOURNAL`, `TEXTURE_GUARD`).
 
+Two more launcher settings that may slow texture streaming (found while
+removing the switches; left as they are until tested in game):
+- `VICTORY_TITLE_PRIORITIES=0` (every launcher) keeps the title's six
+  "idle" threads at idle, the streaming pager among them. The code's own
+  default raises them to "below normal": with all cores busy an idle
+  thread ran about once in 4 s, and loads were seen 1.1 s late on average,
+  4.8 s at worst (`victory-hle` `kernel.rs` `title_priority`).
+- `VICTORY_MAP_THREADS=1` (every launcher): the title's page mappings
+  (how it streams textures into its heap) run on the calling thread alone.
+- A texture whose pages are only partly mapped (it is streaming in) is read
+  again at most every 30 frames (`texture.rs`, "shortcut"): 2 s at 15 fps
+  before a sharper mip shows.
+
 ## 4. Plan (small commits; each builds and passes the tests)
+
+Done (29 Nov): step 1 for `TEXTURE_NO_WAIT`, `TEXTURE_FILL`, `SHOW_AFTER`,
+`KEEP_SHOWN`, `TEXTURE_AWAY_MS`, `RELAY` (stage 1), `RELAY_COPY`,
+`CARD_STEPS`, `CARD_AWAKE`, `INDIRECT_WINDOW`, `INDIRECT_BATCH`, `THIN`,
+`THIN_BACKS_MAX`, `LATE_WAIT_LISTS`, `JOIN_PARTS`, `PORT_GUARD`,
+`PORT_JOURNAL`, `PORT_CONSTANTS`, `PORT_ALL`, `SLOT_EVICT*`, `WINDOW_KB`,
+`ALLOCATOR_TRIM`, `PIPELINE_WAIT_MS`, `EARLY_TEXTURES_MS`,
+`BAKE_TEXTURES_MS`. The game behaves as with the launchers before; the
+launchers' lines for these are now no-ops. Left: `TITLE_PRIORITIES`,
+`MAP_THREADS` (see above), `CARD_BUFFERS_MIN_MB` (tied to the card-size
+tiers).
+
+Large pieces waiting for the user's OK (dead for every player):
+- renderer port 1 (`port.rs`, 416 lines, plus its uses in `shadow.rs`,
+  `host.rs`, `inplace.rs`, `xmem.rs`): every launcher had it off;
+- the non-relay submission path and the relay's late-wait stages 1-2
+  (`host.rs`, `shadow.rs`);
+- `host/upq.rs`, `host/fetchguard.rs` + `host/torn.rs`, `host/rec.rs`,
+  `host/spans.rs`, `host/upcheck.rs` (about 2,400 lines, experiments and
+  checks nobody turns on);
+- the mapping thread pool in `xmem.rs` (with `MAP_THREADS=1` never used).
+
 
 1. 2a: switches every launcher sets -> the only behaviour (no visible change).
 2. 2b: kill switches nobody sets -> delete the dead `=0` branch, file by file.
