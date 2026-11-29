@@ -2970,7 +2970,6 @@ impl State {
             // when the upload has run too.
             let late = !shows_other
                 && !baking
-                && crate::descriptor::host::show_after()
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
             let view = heap.handle(index).and_then(|handle| {
                 if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }

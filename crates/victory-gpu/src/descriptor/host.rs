@@ -539,23 +539,13 @@ struct Flip {
     asked: u64,
 }
 
-/// Whether a title slot shows a texture that is new to it only once the
-/// submission with its upload has finished (`VICTORY_SHOW_AFTER=1`; off).
-/// Shown at once, the lists already on the card read it by index while it is
-/// made: all three losses whose report had the address book (n08, n11, n15)
-/// were page faults in a texture made and shown in the last tenth of a
-/// second.
-pub(crate) fn show_after() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0"))
-}
-
 /// Whether a title slot that would show a texture made while submissions
 /// begun before it may still run shows it only once those have finished
 /// (`VICTORY_SHOW_NEW_LATER`, on; 0: at once, as before; A/B-able).
 ///
-/// [`show_after`] left out slots made "at once" from a draw's table, the
-/// texture pass's paths that are no upload of theirs, and the heap's own
+/// Showing a new texture only once the submission with its upload has run
+/// (it was `VICTORY_SHOW_AFTER=1`, every launcher's; now always) left out
+/// slots made "at once" from a draw's table, the texture pass's paths that are no upload of theirs, and the heap's own
 /// look at buffer views: the device losses of steps-ab2, start-3 and the
 /// user's play-1125-2107 (no ray tracing) were all page faults at the first
 /// byte of a texture in a block made that millisecond, its slot changed "at
@@ -594,7 +584,7 @@ fn begun_before(view: &View) -> Option<u64> {
     crate::pool::begun_before(texture)
 }
 
-/// Slots shown late ([`show_after`]), the frames they waited, the longest;
+/// Slots shown late (once their upload has run), the frames they waited, the longest;
 /// those that were given the neutral texture meanwhile; those not shown any
 /// more when their time came.
 static LATE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -2654,14 +2644,10 @@ impl HostHeap {
     /// memory unmaps it before it maps it again, and what was shown went
     /// black for the pictures in between (session play-1125-0127: faces,
     /// books, posters and sleeves for 0.3 to 2 s). Only when it is still
-    /// away `AWAY_MS` after it was first found away
-    /// (`VICTORY_TEXTURE_AWAY_MS`; 0: at once, as before).
+    /// away `AWAY_MS` (10 s, every launcher's `VICTORY_TEXTURE_AWAY_MS`; 3 s
+    /// before) after it was first found away.
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
-        const AWAY_MS: u64 = 3000;
-        static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let wait = *WAIT.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
-        });
+        const AWAY_MS: u64 = 10_000;
         let _made = self.made.lock(index);
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
@@ -2670,11 +2656,10 @@ impl HostHeap {
         {
             let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
             match away.get(&index) {
-                Some(&(was, since)) if was == key && now.saturating_sub(since) < wait => return false,
+                Some(&(was, since)) if was == key && now.saturating_sub(since) < AWAY_MS => return false,
                 Some(&(was, _)) if was == key => {
                     away.remove(&index);
                 }
-                _ if wait == 0 => {}
                 _ => {
                     away.insert(index, (key, now));
                     return false;
@@ -2783,7 +2768,7 @@ impl HostHeap {
             let old = view_at(shown as u32, (shown >> 32) as u32);
             let kept = old.is_some_and(|old| match kin(&old, &view) {
                 Kin::Same => true,
-                kin => crate::resource::room_lately() && kin.kept(keep_shown()),
+                kin => crate::resource::room_lately() && kin.kept(),
             });
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
@@ -2835,11 +2820,10 @@ impl HostHeap {
     }
 
     /// [`HostHeap::mirror`] of a slot whose table a draw read: a texture made
-    /// a moment ago is shown after the draw's list ([`show_after`]; the draw
+    /// a moment ago is shown after the draw's list (the draw
     /// reads the table's dynamic slots).
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        if show_after()
-            && index < self.count
+        if index < self.count
             && !self.texture_slot_made_from(index, handle)
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
@@ -3841,7 +3825,7 @@ impl HostHeap {
                 // ([`keep_shown`]): black, then grey for a frame or two is
                 // what popped.
                 if is_texture_view(&old) {
-                    let kept = crate::resource::room_lately() && kin.kept(keep_shown());
+                    let kept = crate::resource::room_lately() && kin.kept();
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -3871,7 +3855,7 @@ impl HostHeap {
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| match kin(&old, &view) {
                     Kin::Same => true,
-                    kin => crate::resource::room_lately() && kin.kept(keep_shown()),
+                    kin => crate::resource::room_lately() && kin.kept(),
                 });
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
@@ -5216,14 +5200,11 @@ enum Kin {
 }
 
 impl Kin {
-    /// Whether the slot goes on showing what it shows, by [`keep_shown`].
-    fn kept(self, keep: u8) -> bool {
-        match self {
-            Kin::Same => true,
-            Kin::Moved | Kin::Sized => keep >= 1,
-            Kin::Other => keep >= 2,
-            Kin::None => false,
-        }
+    /// Whether the slot goes on showing what it shows: any texture of the same
+    /// dimension does (it was `VICTORY_KEEP_SHOWN=2`, every launcher's; 0
+    /// showed zeros, then the neutral texture, 1 only the same kind).
+    fn kept(self) -> bool {
+        !matches!(self, Kin::None)
     }
 }
 
@@ -5257,20 +5238,6 @@ fn kin(old: &View, new: &View) -> Kin {
         (a, b) if a == b => Kin::Other,
         _ => Kin::None,
     }
-}
-
-/// Whether a slot that is written with a view of another texture goes on
-/// showing the one it shows until the new one is made and its upload has run
-/// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
-/// texture; 1: one of the same kind in another place or size; 2: any of the
-/// same dimension.
-fn keep_shown() -> u8 {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
-        return if on { 2 } else { 0 };
-    }
-    static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
 /// Slots that showed a texture and were written with a view of another,
@@ -6083,8 +6050,8 @@ mod tests {
         assert_eq!(kin(&old, &view(twice, 83, 4, 0x2000_0000)), Kin::Other);
         assert_eq!(kin(&old, &view(texture, 98, 9, 0x2000_0000)), Kin::None);
         assert_eq!(kin(&old, &view(buffer, 98, 1, 0x2000_0000)), Kin::None);
-        for (kin, kept) in [(Kin::Same, [true; 3]), (Kin::Moved, [false, true, true]), (Kin::Sized, [false, true, true]), (Kin::Other, [false, false, true]), (Kin::None, [false; 3])] {
-            assert_eq!([0, 1, 2].map(|keep| kin.kept(keep)), kept, "{kin:?}");
+        for (kin, kept) in [(Kin::Same, true), (Kin::Moved, true), (Kin::Sized, true), (Kin::Other, true), (Kin::None, false)] {
+            assert_eq!(kin.kept(), kept, "{kin:?}");
         }
     }
 
