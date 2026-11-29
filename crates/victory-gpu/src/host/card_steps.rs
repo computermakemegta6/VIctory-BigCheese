@@ -1,13 +1,14 @@
 //! Steps of a submission that read title memory flights in the air may
 //! still write, done on the card in the flights' order instead of on the
-//! CPU after a wait for them (`VICTORY_CARD_STEPS`, see [`stage`]).
+//! CPU after a wait for them (stage 2, see [`STAGE`]; it was
+//! `VICTORY_CARD_STEPS=2`, every launcher's).
 
 use std::sync::Arc;
 
 use super::*;
 use crate::shadow::Shadow;
 
-/// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
+/// The stage: `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
 /// submission that depend on them. Only with the relay's second stage
@@ -74,14 +75,7 @@ use crate::shadow::Shadow;
 /// found the bytes at once; now it finds them when the flight has landed.
 /// The landing tells the guards (`crate::watch::landing`), so a texture
 /// made from older bytes is made again. This is why stage 2 is its own.
-pub(super) fn stage() -> u32 {
-    static STAGE: OnceLock<u32> = OnceLock::new();
-    *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
-        Some("1") => 1,
-        Some("2") => 2,
-        _ => 0,
-    })
-}
+pub(super) const STAGE: u32 = 2;
 
 /// Whether a copy at its place in a list ([`place`]) is only in the way of
 /// what is done on the card in front of the lists if that stands behind it in
@@ -178,9 +172,6 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
 
 /// The destinations of copies done here that have not landed.
 pub(super) fn copies(line: &Line) -> Vec<Writer> {
-    if stage() < 2 {
-        return Vec::new();
-    }
     let flying = line.line.iter().filter_map(|l| match l {
         Late::Run(flight) => flight.own.as_ref(),
         _ => None,
@@ -261,7 +252,7 @@ fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
 /// writes, is of a higher level. Our list does them level by level.
 fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
     let takes = |d: &Does| match *d {
-        Does::Copy { .. } if stage < 2 => Err("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)"),
+        Does::Copy { .. } if stage < 2 => Err("a buffer copy (stage 2 does it on the card)"),
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
         _ => Ok(()),
     };
@@ -570,7 +561,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
 /// list ([`BEHIND_PLACED`]) is done on the card in front of a submission of
 /// its own, behind that copy.
 pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
-    if stage() == 0 || !relay_exact() || !placed_order() || runs.len() < 2 {
+    if !relay_exact() || !placed_order() || runs.len() < 2 {
         return None;
     }
     // (Most submissions have none.)
@@ -582,7 +573,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, false)?;
     let (does, steps) = does_of(&written, runs);
     let mut behind = None;
-    if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
+    if plan(&does, STAGE, true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
     }
     let (placed, reader) = behind?;
@@ -770,7 +761,7 @@ impl Host {
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
     pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
-        if stage() == 0 || !relay_exact() {
+        if !relay_exact() {
             return None;
         }
         let (written, copies) = {
@@ -804,7 +795,7 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let chosen = plan(&does, STAGE, placed_order(), &mut None)?;
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -925,7 +916,7 @@ impl Host {
             }
         }
         #[cfg(feature = "diagnostics")]
-        own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
+        own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
         for level in 0..=levels {
             let mut reads = Vec::new();
@@ -1015,14 +1006,11 @@ fn noted(ops: &[Op]) {
 
 /// For the frame-rate line.
 pub(super) fn log(frames: f64) {
-    if stage() == 0 {
-        return;
-    }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
+        "steps done on the card instead of waiting for flights, per frame (stage {}): {:.2} fills, {:.2} buffer \
          copies, {:.1} KB; {:.2} submissions refused and waited",
-        stage(),
+        STAGE,
         d[0],
         d[1],
         d[2] / 1024.0,
@@ -1413,13 +1401,13 @@ mod tests {
     }
 
     /// The whole way, in a process of its own with the relay on:
-    /// `VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 cargo test -p victory-gpu --lib
+    /// `VICTORY_RELAY=2 cargo test -p victory-gpu --lib
     /// card_steps -- --ignored --test-threads=1`. A flight's list writes
     /// part of what the next submission's copy reads, the title wrote the
     /// rest; the copy is done on the card behind the flight, and a second
     /// one reads what the first wrote. Title memory ends as on the CPU.
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 and a process of its own"]
     fn a_copy_behind_a_flight_reads_what_the_flight_wrote() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const LEN: usize = 4 << 20;
@@ -1430,7 +1418,7 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        assert!(relay_exact() && stage() == 2, "set VICTORY_RELAY=2 VICTORY_CARD_STEPS=2");
+        assert!(relay_exact(), "set VICTORY_RELAY=2");
         // Two title buffers: in the first a copy within it, from it into the
         // second, and back.
         let (title, start) = {

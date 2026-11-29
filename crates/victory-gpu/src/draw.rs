@@ -245,7 +245,7 @@ fn write_skip() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_SKIP").is_none_or(|v| v != "0"))
 }
 
-/// A run of indirect records clamped in one pass ([`windows`]): the host
+/// A run of indirect records clamped in one pass ([`WINDOW_MOST`]): the host
 /// copy they came from (its number), their kind and stride, the offset of
 /// the first in that copy, how many, and the list's scratch buffer that
 /// holds them clamped, record `i` at `i * step`.
@@ -255,19 +255,19 @@ struct Window {
     kind: u32,
     stride: u32,
     /// How far apart the records are in the copy, and in the scratch
-    /// buffer: what the title walks them by ([`windows`]).
+    /// buffer: what the title walks them by ([`WINDOW_MOST`]).
     step: u32,
     base: u64,
     records: u32,
     scratch: ID3D12Resource,
 }
 
-/// The most records clamped in one pass ([`windows`]).
+/// The most records clamped in one pass ([`WINDOW_MOST`]).
 const WINDOW_MOST: u64 = 64;
 
-/// Whether indirect draws that read record after record of one argument
-/// buffer are clamped a window at a time (`VICTORY_INDIRECT_WINDOW=1`; off
-/// by default).
+/// Indirect draws that read record after record of one argument buffer are
+/// clamped a window at a time (it was `VICTORY_INDIRECT_WINDOW=1`, every
+/// launcher's; always now).
 ///
 /// The title issues its mesh draws one record per call, each from the next
 /// slot of the same argument buffer: 3,460 a frame in gameplay, and before
@@ -276,7 +276,7 @@ const WINDOW_MOST: u64 = 64;
 /// the timing run of the lit scene (run 79) a shadow draw of next to
 /// nothing cost 14-16 microseconds, 4,126 records a frame.
 ///
-/// With the switch, when a draw asks for a record a short step after the
+/// When a draw asks for a record a short step after the
 /// one drawn before, the clamp takes that record and the ones that step
 /// apart after it (16, then twice as many each time, [`WINDOW_MOST`] at
 /// most, never past the buffer) into
@@ -294,7 +294,7 @@ const WINDOW_MOST: u64 = 64;
 /// words of a mesh dispatch) for records it keeps 32 bytes apart (2,173 of
 /// a frame's 3,349 mesh records in run 87's listed frame; 283 are 16
 /// apart, which ends a window). Walked by the named stride the window
-/// never opened: run 87, with the switch, still clamped 5,068 records a
+/// never opened: run 87, with windows, still clamped 5,068 records a
 /// frame one at a time.
 ///
 /// What it costs the guard against garbage records: nothing against a
@@ -307,10 +307,6 @@ const WINDOW_MOST: u64 = 64;
 /// (`crate::indirect::bound_ahead`); a tail record that looks real is
 /// charged what it asks, a few thousand of 2^27. And arguments the title's CPU side changes are seen as
 /// before, at the next submission.
-fn windows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
-}
 
 /// Whether indirect executions whose arguments or count lie in title memory
 /// the card reads in place (renderer port 1, `VICTORY_PORT_CONSTANTS=1`) are
@@ -429,9 +425,10 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     );
 }
 
-/// Whether indirect executions of one record are clamped in batches
-/// (`crate::indirect::batch`; `VICTORY_INDIRECT_BATCH=0`: each on its own,
-/// or in windows ([`windows`])).
+/// Indirect executions of one record are clamped in batches
+/// (`crate::indirect::batch`; it was `VICTORY_INDIRECT_BATCH=2`, every
+/// launcher's: `0` clamped each on its own or in windows, `1` ended a batch at
+/// every dispatch).
 ///
 /// A frame of gameplay has 4,809 indirect executions (a capture: 3,523 mesh
 /// draws, 948 dispatches, 338 draws), and with the windows still 2,355
@@ -450,27 +447,18 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
 /// ours: there is nothing between them to wait for but draws that store to
 /// no buffer.
 ///
-/// `VICTORY_INDIRECT_BATCH=2`: a dispatch does not end the batch before the
+/// A dispatch does not end the batch before the
 /// title waits for it (a barrier, or a pipeline sync) or draws: what a
 /// dispatch writes is not there for a later command without a wait, and
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
-/// time) are not held up by waits of ours. Off: whether the title has ways
-/// to wait that do not pass through its lists' methods is not known.
-fn batches() -> u8 {
-    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
-        Ok("0") => 0,
-        Ok("2") => 2,
-        _ => 1,
-    })
-}
-
-/// The records clamped by the pass opened last ([`batches`]).
+/// time) are not held up by waits of ours.
+///
+/// This holds the records clamped by the pass opened last.
 struct Batch {
     table: crate::indirect::batch::Table,
     scratch: ID3D12Resource,
     /// Dispatches since, which may have written arguments
-    /// (`VICTORY_INDIRECT_BATCH=2`).
+    /// (before the title waits for them).
     wrote: bool,
     /// Holds indirect records from Port 1 in-place memory: must end at every
     /// title sync point ([`State::synced`]), not only after tracked shader writes.
@@ -632,10 +620,10 @@ pub(crate) struct State {
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
     /// The indirect records clamped last, if later draws may still read
-    /// them ([`windows`]).
+    /// them ([`WINDOW_MOST`]).
     window: Option<Window>,
     /// The records clamped in a batch, if later executions may still read
-    /// them ([`batches`]).
+    /// them ([`Batch`]).
     batch: Option<Batch>,
     /// True after an indirect clamp's global `uav_barrier` until the next
     /// UAV-writing draw/dispatch, copy, sync, or host-list cut.
@@ -4328,7 +4316,7 @@ impl State {
     fn buffers_written(&mut self) {
         self.uav_clean = false;
         match &mut self.batch {
-            Some(batch) if !batch.in_place && batches() == 2 => batch.wrote = true,
+            Some(batch) if !batch.in_place => batch.wrote = true,
             batch => *batch = None,
         }
     }
@@ -4363,7 +4351,7 @@ impl State {
     }
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
-    /// is, from the open batch or a new one ([`batches`]). `None` if it
+    /// is, from the open batch or a new one ([`Batch`]). `None` if it
     /// cannot be clamped in one.
     fn batched(
         &mut self,
@@ -4375,7 +4363,7 @@ impl State {
     ) -> Option<(ID3D12Resource, u64)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
-        // Another host list, or this one after its reset ([`windows`]).
+        // Another host list, or this one after its reset ([`WINDOW_MOST`]).
         if list.first_use(BATCH_USE) {
             self.batch = None;
         }
@@ -4523,8 +4511,8 @@ impl State {
             }
             self.window = None;
         }
-        // One record without a count: clamped in a batch (`batches`).
-        let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
+        // One record without a count: clamped in a batch.
+        let batch = if !alone && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind, ordered)
         } else {
@@ -4533,14 +4521,13 @@ impl State {
         if batch.is_some() {
             self.window = None;
         }
-        // A window of records clamped in one pass (`windows`): for single
+        // A window of records clamped in one pass (`WINDOW_MOST`): for single
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
         // or may write the arguments.
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
-        let windowed = windows()
-            && !ordered
+        let windowed = !ordered
             && kind != DISPATCH
             && max == 1
             && count.is_none()

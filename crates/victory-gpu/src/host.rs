@@ -2978,23 +2978,20 @@ pub(crate) fn relay() -> bool {
     *ON.get_or_init(|| late_stage() > 0 && crate::shadow::relay())
 }
 
-/// The relay's second stage (`VICTORY_RELAY=2`): a submission that reads
+/// The relay's second stage (the only one now; `VICTORY_RELAY=1` asked for the
+/// first, nobody set it): a submission that reads
 /// title memory a flight's shaders may write (a title buffer copy, a fill
 /// of upload memory, a texture) waits only until the flights that declared
 /// that memory have landed, not for everything in the air; and at
-/// [`late_most`] lists in the air it waits until there are fewer. At `1`
-/// both wait for everything.
+/// [`late_most`] lists in the air it waits until there are fewer.
 fn relay_exact() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    // Stage 2 unless `VICTORY_RELAY=1` asks for the first one (the default
-    // since the walls of the first room were found drawn in every run with
-    // this set and in fewer than half without it).
-    *ON.get_or_init(|| relay() && std::env::var_os("VICTORY_RELAY").is_none_or(|v| v == "2"))
+    relay()
 }
 
 /// Whether the pieces the relay fetches from the card's memory come over the
-/// card's copy queue (`VICTORY_RELAY_COPY=1`) and not over the queue that
-/// draws.
+/// card's copy queue and not over the queue that draws: always outside the
+/// crate's tests (it was `VICTORY_RELAY_COPY=1`, every launcher's; the tests
+/// still read it, some of them want it off).
 ///
 /// On the drawing queue a fetch runs behind whatever was sent meanwhile,
 /// and with the relay that is most of a frame: the thread that lands flights
@@ -3010,7 +3007,7 @@ fn relay_exact() -> bool {
 /// may be in what is fetched, as before.
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !cfg!(test) || std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
 }
 
 /// Whether `fetchguard` cross-queue sync runs for copy-queue card fetches
@@ -3599,7 +3596,7 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
         // copy of its own there. With [`card_steps`] the pages of the
         // title's ring of constants come here too, which were waited for
         // before: hundreds of short runs each, at about 1.5 us a run.
-        let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
+        let mut runs_left = 4096;
         UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
         spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
         return spans;
@@ -4002,9 +3999,7 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                if card_steps::stage() > 0 {
-                    line.landing = card_steps::writers(&items);
-                }
+                line.landing = card_steps::writers(&items);
                 break Ok(items);
             }
         };
@@ -6200,7 +6195,7 @@ impl Host {
         mut stale: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
         ranges: &[(usize, usize)],
     ) {
-        if relay_exact() && card_steps::stage() > 0 {
+        if relay_exact() {
             for _ in 0..3 {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
@@ -7812,7 +7807,7 @@ impl HostList {
     /// As [`HostList::defer_fill`], for upload memory [`HostList::upload`]
     /// gave (`at` bytes into `buffer`).
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, at: u64, dst: *mut u8, src: *const u8, len: usize) {
-        let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone(), at));
+        let to = Some(card_steps::FillTo::Buffer(buffer.clone(), at));
         self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
@@ -7871,7 +7866,7 @@ impl HostList {
     /// fence-based ring ([`crate::fenced`]); not zeroed.
     pub(crate) fn upload(&self, _host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let heap = if card_steps::stage() > 1 { crate::fenced::Heap::Shared } else { crate::fenced::Heap::Upload };
+        let heap = crate::fenced::Heap::Shared;
         let lease = crate::fenced::take(heap, size, 512)?;
         let got = (lease.buffer().clone(), lease.offset(), lease.data());
         self.deferred().hold_upload(lease);
