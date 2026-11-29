@@ -64,8 +64,8 @@ Whole files or large blocks, never run by a player:
 - `host/upq.rs` (`UP_QUEUE`, copy-queue upload, 230 lines)
 - `host/fetchguard.rs` + `host/torn.rs` (`FETCH_GUARD`, `FETCH_CHECK`, 520 lines)
 - `host/rec.rs` (`JOIN_BARRIERS`, 135 lines)
-- `host/spans.rs` (`CARD_SPANS` timing, 232 lines); `host/upcheck.rs`
-  (`UPCOPY_CHECK`, 1,291 lines, a check) deleted on 30 Nov (the user asked for a
+- `host/spans.rs` (`CARD_SPANS` timing, 232 lines) and `host/upcheck.rs`
+  (`UPCOPY_CHECK`, 1,291 lines, a check): both deleted on 30 Nov (the user asked for a
   smaller code base)
 - `shadow.rs`: `WINDOWS_BAR_PCT` (LibsMQG's share; the 16 GB launcher says
   it is left off on purpose), `CARD_WINDOWS_MB`, `WINDOWS_OWN`,
