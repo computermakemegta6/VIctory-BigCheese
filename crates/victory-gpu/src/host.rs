@@ -2764,8 +2764,6 @@ struct CardPlan {
     sent_as: u64,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
-    /// With [`upq`]: the copy list and buffer what went up came through.
-    up: Option<upq::Slot>,
     /// With [`relay_copy`]: the copies the submission writes on the card,
     /// counted until it is done with ([`fetchguard`]).
     writes: Option<fetchguard::Writes>,
@@ -4316,7 +4314,6 @@ pub(crate) mod indirects;
 mod panel;
 mod place;
 mod send;
-mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 mod torn;
 #[cfg(feature = "diagnostics")]
@@ -4975,7 +4972,6 @@ impl Host {
             fetchguard::writing(&self.queue, copies.collect())
         });
         let mut used: Vec<(bool, Prelude)> = Vec::new();
-        let mut up = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
@@ -4999,37 +4995,13 @@ impl Host {
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
                     if let Some(own) = &own {
-                        // With `upq`: the submission's own memory (the PC's)
-                        // comes whole into a buffer of ours in the card's on
-                        // the copy queue; the sends come from there.
-                        if upq::on() {
-                            let (memory, used) = own.source();
-                            up = upq::send(self, &self.queue, &[(memory, 0, memory, used)], |_, _, _| {});
-                        }
-                        let from = up.as_ref().and_then(upq::Slot::bounce);
-                        own.record(self, list, &dirty, from);
-                    }
-                    // With `upq`: the PC's bytes come into a buffer of ours
-                    // on the copy queue, and this list copies them from
-                    // there (the card's memory), after a wait for that.
-                    if own.is_none() && upq::on() {
-                        let sides: Vec<_> = dirty.iter().map(|(shadow, _)| shadow.card_sides()).collect();
-                        let mut ranges: Vec<upq::Range<'_>> = Vec::new();
-                        for ((shadow, rs), side) in dirty.iter().zip(&sides) {
-                            if let Some((staging, _, _)) = side {
-                                ranges.extend(rs.iter().map(|&(a, b)| (&shadow.buffer, a as u64, *staging, (b - a) as u64)));
-                            }
-                        }
-                        up = upq::send(self, &self.queue, &ranges, |i, bounce, at| {
-                            let (card, offset, _, bytes) = ranges[i];
-                            list.CopyBufferRegion(card, offset, bounce, at, bytes);
-                        });
+                        own.record(self, list, &dirty);
                     }
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() && up.is_none() {
+                        if own.is_none() {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
@@ -5114,7 +5086,6 @@ impl Host {
             lists: used,
             sent_as,
             sends: own.map(send::Own::memory),
-            up,
             writes,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
@@ -5235,9 +5206,6 @@ impl Host {
     fn card_done(&self, plan: CardPlan) {
         if let Some(memory) = plan.sends {
             send::give_back(memory);
-        }
-        if let Some(slot) = plan.up {
-            upq::give_back(slot);
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
@@ -10173,7 +10141,6 @@ impl Meter {
             late_line(frames);
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
-            upq::line(frames);
             crate::shadow::back_line(frames);
             submit_phases_line(frames);
             #[cfg(feature = "diagnostics")]
