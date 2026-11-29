@@ -145,8 +145,9 @@ done and measured.
      - **When it is on**: only with the title's structure builder
        (`VICTORY_BVH_BUILDER=1`; without it there is nothing to walk) on a
        device with ray tracing tier 1.1 (`live::configure`, at device
-       setup). The translator's switch is part of the shader caches' key
-       (`translation_fingerprint`).
+       setup). The shader cache keeps the programs with node tests apart
+       while it is on (`shader_cache::key`); the rest of the cache is
+       shared.
      - **Which top levels**: at a dispatch of a guided program, the views
        whose title address the program asks for (`USER_VIEW_ADDRESS`)
        that are views of a ray-tracing structure (D3D12 names only top

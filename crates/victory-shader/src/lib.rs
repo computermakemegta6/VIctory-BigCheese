@@ -47,3 +47,22 @@ pub enum ShaderError {
     #[error("GFX10 code at {offset:#x}: {what} is not supported")]
     Unsupported { offset: usize, what: &'static str },
 }
+
+/// Whether a console shader container holds a ray-tracing node test
+/// (`image_bvh*_intersect_ray`): its translation then depends on
+/// [`emit::guided_walks`], which a cache of translations must key on.
+pub fn has_node_tests(container: &[u8]) -> bool {
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(part) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = native_programs(part.data) else {
+        return false;
+    };
+    programs.iter().any(|p| {
+        gfx10::decode(&p.code)
+            .is_ok_and(|code| code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+    })
+}

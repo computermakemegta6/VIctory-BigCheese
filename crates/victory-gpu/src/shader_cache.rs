@@ -149,6 +149,22 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// What a translation of `container` is kept under: [`build`], and for a
+/// program with ray-tracing node tests whether walks are guided
+/// (`victory_shader::emit::guided_walks`; only with the structure
+/// builder). Only those programs translate differently with it, so the
+/// rest of the cache stays good when it changes.
+fn key(container: &[u8]) -> [u8; 32] {
+    let build = build();
+    if !victory_shader::emit::guided_walks() || !victory_shader::has_node_tests(container) {
+        return build;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build);
+    hash.update(b"guided walks");
+    *hash.finalize().as_bytes()
+}
+
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
@@ -163,7 +179,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
+        Some(cache) => cached(cache, &key(container), container, translate, true)?,
         None => translate(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
@@ -175,7 +191,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &key(container), container, translate, refresh_in_runs()),
         None => translate(container),
     }
 }

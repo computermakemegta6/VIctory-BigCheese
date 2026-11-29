@@ -74,6 +74,7 @@ fn main() {
                 continue;
             }
             found += 1;
+            assert!(victory_shader::has_node_tests(&bytes), "has_node_tests misses {}", path.display());
             // With the walks guided: whether it translates, and the views
             // whose title address it asks the host for (where its top
             // levels come from).
