@@ -26,7 +26,7 @@ $smallCmd = Find-Launcher @('Play-16GB-RAM.cmd', 'Play-BigCheese-AMD-16GB-RAM.cm
 # ------------------------------------------------------------ settings
 $ramGb = 16
 try { $ramGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB) } catch {}
-$settings = @{ rt = '0'; ram16 = $(if ($ramGb -le 24) { '1' } else { '0' }); vram8 = '0'; console = 'series-x' }
+$settings = @{ rt = '0'; ram16 = $(if ($ramGb -le 24) { '1' } else { '0' }); vram8 = '0'; lossless = '0'; console = 'series-x' }
 if (Test-Path $settingsFile) {
     foreach ($line in Get-Content $settingsFile) {
         if ($line -match '^(\w+)=(.*)$') { $settings[$Matches[1]] = $Matches[2].Trim() }
@@ -72,7 +72,7 @@ $form.Text = 'VIctory-BigCheese'
 $form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
 $form.StartPosition = 'CenterScreen'
-$form.ClientSize = New-Object System.Drawing.Size([int](280 * $scale), [int](504 * $scale))
+$form.ClientSize = New-Object System.Drawing.Size([int](280 * $scale), [int](540 * $scale))
 $form.BackColor = [System.Drawing.Color]::Black
 $iconFile = Join-Path $here 'the_big_cheese.ico'
 if (Test-Path $iconFile) { try { $form.Icon = New-Object System.Drawing.Icon($iconFile) } catch {} }
@@ -362,19 +362,24 @@ $browse.Add_Click({
 })
 
 # ------------------------------------------------------------ page 2: options
-$page2 = New-Panel ($form.ClientSize.Height - 392) 380
+$page2 = New-Panel ($form.ClientSize.Height - 442) 430
 $page2.Visible = $false
 [void](New-Label $page2 'Options' 14 10 200 22 $bold $cheese)
 $rt = New-Check $page2 'Ray tracing' 'Reflections and shadows traced; about half the fps in busy streets.' 38 ($settings.rt -eq '1')
 $ram16 = New-Check $page2 '16 GB of RAM' 'Memory settings for a PC with 16 GB of RAM.' 88 ($settings.ram16 -eq '1')
 $vram8 = New-Check $page2 '8 GB graphics card' 'Card memory sized for 8 GB (a first guess, not measured).' 138 ($settings.vram8 -eq '1')
-[void](New-Label $page2 'Console' 14 190 200 22 $bold $cheese)
+# For the Lossless Scaling app (or another tool that captures the window and
+# generates frames over it): the window borderless and the size of the
+# monitor, and our FSR frame generation out of the run, so that two frame
+# generators never run one over the other. docs\lossless-scaling.md.
+$lossless = New-Check $page2 'Lossless Scaling' 'For the Lossless Scaling app: borderless, our frame gen off.' 188 ($settings.lossless -eq '1')
+[void](New-Label $page2 'Console' 14 240 200 22 $bold $cheese)
 $seriesX = New-Object System.Windows.Forms.RadioButton
 $seriesX.Text = 'Series X (recommended)'
-$seriesX.SetBounds(14, 214, $page2.Width - 28, 24)
+$seriesX.SetBounds(14, 264, $page2.Width - 28, 24)
 $seriesS = New-Object System.Windows.Forms.RadioButton
 $seriesS.Text = 'Series S (less detail, less memory, more tree flicker)'
-$seriesS.SetBounds(14, 240, $page2.Width - 28, 24)
+$seriesS.SetBounds(14, 290, $page2.Width - 28, 24)
 foreach ($r in $seriesX, $seriesS) {
     $r.Font = $bold; $r.ForeColor = [System.Drawing.Color]::White
     $r.BackColor = [System.Drawing.Color]::Transparent; $r.Cursor = [System.Windows.Forms.Cursors]::Hand
@@ -401,9 +406,9 @@ function Update-RayTracing {
 $ram16.Add_CheckedChanged({ Update-RayTracing })
 $seriesX.Add_CheckedChanged({ Update-RayTracing })
 Update-RayTracing
-$saves = New-Button $page2 'Open saves folder' 14 280 ($page2.Width - 28) 32 $false
-$back = New-Button $page2 'Back' 14 322 110 44 $false
-$play = New-Button $page2 'PLAY' 134 322 ($page2.Width - 148) 44 $true
+$saves = New-Button $page2 'Open saves folder' 14 330 ($page2.Width - 28) 32 $false
+$back = New-Button $page2 'Back' 14 372 110 44 $false
+$play = New-Button $page2 'PLAY' 134 372 ($page2.Width - 148) 44 $true
 $play.Font = $titleFont
 
 $next.Add_Click({ $page1.Visible = $false; $page2.Visible = $true })
@@ -431,11 +436,17 @@ $play.Add_Click({
     $settings.ram16 = $(if ($ram16.Checked) { '1' } else { '0' })
     $settings.vram8 = $(if ($vram8.Checked) { '1' } else { '0' })
     $settings.console = $(if ($seriesS.Checked) { 'series-s' } else { 'series-x' })
+    $settings.lossless = $(if ($lossless.Checked) { '1' } else { '0' })
     Save-Settings
 
     # Only for the run started here (the .cmd launchers keep settings set before them).
     $env:VICTORY_CONSOLE = $settings.console
     if ($rt.Checked) { $env:VICTORY_BVH_BUILDER = '1' } else { Remove-Item Env:VICTORY_BVH_BUILDER -ErrorAction SilentlyContinue }
+    if ($lossless.Checked) {
+        $env:VICTORY_WINDOW = 'borderless'; $env:VICTORY_FIDELITYFX_FRAMEGEN = '0'
+    } else {
+        Remove-Item Env:VICTORY_WINDOW, Env:VICTORY_FIDELITYFX_FRAMEGEN -ErrorAction SilentlyContinue
+    }
     $card8 = @{
         VICTORY_WINDOWS_BAR_MB = '2048'; VICTORY_CARD_BUFFERS_MB = '1024'; VICTORY_INPLACE_MB = '512'
         VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1536'; VICTORY_WINDOW_CARD_PERCENT = '80'

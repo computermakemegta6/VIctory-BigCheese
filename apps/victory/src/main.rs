@@ -157,6 +157,11 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
+        /// The game window: a window, or borderless and the size of its
+        /// monitor (for Lossless Scaling and other capture tools). Alt+Enter
+        /// switches between them in play.
+        #[arg(long, value_enum, default_value_t = Window::Windowed)]
+        window: Window,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -180,6 +185,12 @@ enum Unimplemented {
 enum Console {
     SeriesX,
     SeriesS,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Window {
+    Windowed,
+    Borderless,
 }
 
 fn main() -> Result<()> {
@@ -243,8 +254,13 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
+            window,
             title_args,
         } => {
+            #[cfg(windows)]
+            victory_gpu::window_mode::set_borderless(window == Window::Borderless);
+            #[cfg(not(windows))]
+            let _ = window;
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }

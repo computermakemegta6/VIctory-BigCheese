@@ -171,6 +171,12 @@ Frame rate and AMD FSR
   card at every frame, 9.4 real fps, which VICTORY_FRAMEGEN_AHEAD=0 brings
   back). VICTORY_FRAMEGEN_PAUSED=0 starts it on; Play-No-FG.cmd (or
   VICTORY_FIDELITYFX_FRAMEGEN=0) leaves it out of the run altogether.
+- Lossless Scaling (the Steam app): tick "Lossless Scaling" in the launcher.
+  The game starts borderless full screen with our frame generation left out
+  (two frame generators on top of each other look and feel worse). In
+  Lossless Scaling: Scaling type Off, LSFG 3, Mode Adaptive at your refresh
+  rate, then its Scale hotkey (Ctrl+Alt+S) with the game in front.
+- Alt+Enter switches the game between a window and borderless full screen.
 - F3 shows the frame rate and the card's memory.
 
 

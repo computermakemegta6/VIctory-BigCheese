@@ -50,6 +50,8 @@ mod book;
 #[cfg(windows)]
 mod framegen;
 #[cfg(windows)]
+pub mod window_mode;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod dxr;

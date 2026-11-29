@@ -86,6 +86,9 @@ rem The console model the game sees: series-s gives it about 7.6 GB, which a
 rem 16 GB PC needs (series-x: about 13.5). set VICTORY_CONSOLE=series-x before
 rem this file to use it anyway.
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-s"
+rem The game window: windowed, or borderless (the size of the monitor, for
+rem Lossless Scaling). Alt+Enter switches between them while playing.
+if not defined VICTORY_WINDOW set "VICTORY_WINDOW=windowed"
 
 rem --- 16 GB of RAM (measured on cool_fox, which shares this memory code) ---
 rem The card's memory below is sized for a 16 GB graphics card. With an 8 GB
@@ -267,8 +270,8 @@ rem file off or small the game can end with "memory allocation of ... bytes
 rem failed" even with 48 GB of RAM: say so before it starts.
 powershell -NoProfile -Command "try { $c = Get-CimInstance Win32_ComputerSystem; if (-not $c.AutomaticManagedPagefile) { $s = @(Get-CimInstance Win32_PageFileSetting); $auto = @($s | Where-Object { $_.MaximumSize -eq 0 }).Count; $max = ($s | Measure-Object MaximumSize -Sum).Sum; if ($s.Count -eq 0 -or ($auto -eq 0 -and $max -lt 16384)) { ''; ('Warning: the page file is ' + $(if ($s.Count -eq 0) { 'off' } else { 'at most ' + $max + ' MB' }) + '. The game can then run out of memory and close'); 'with: memory allocation of ... bytes failed. Set it to System managed size:'; 'Start, type: View advanced system settings, Performance Settings, Advanced,'; 'Virtual memory Change, tick Automatically manage, OK, then restart the PC.'; '' } } } catch {}"
 echo Starting the game (%VICTORY_CONSOLE%). Keep this window open; closing it quits the game.
-echo F3: FPS and VRAM. F7: frame generation off and on.
-"%runner%" run "%VICTORY_GAME_DIR%\%exe_name%" --console %VICTORY_CONSOLE% --execute
+echo F3: FPS and VRAM. F7: frame generation off and on. Alt+Enter: borderless full screen.
+"%runner%" run "%VICTORY_GAME_DIR%\%exe_name%" --console %VICTORY_CONSOLE% --window %VICTORY_WINDOW% --execute
 set "code=%errorlevel%"
 if not "%code%"=="0" (
   echo.
