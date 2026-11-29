@@ -620,13 +620,12 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::tight_ram() || crate::residency::pressured() {
-        crate::fenced::let_go_spare();
+        trim_spare_chunks();
     }
     if crate::residency::trim_needed() || crate::residency::tight_ram() {
         crate::shadow::evict_unused();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
-    crate::fenced::sweep();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -639,20 +638,12 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
-/// The fence value the work begun or queued so far signals: the newest
-/// submission begun, and those the title made that the host has not begun
-/// (they get the next numbers). What may still use memory let go now
-/// ([`crate::fenced::Tag::mark`]).
-pub(crate) fn fence_mark() -> u64 {
-    let queued = crate::queue::queued();
-    STARTED.load(Ordering::Acquire) + queued
-}
-
 /// Drops `object` once every submission running now has finished: at once
-/// if none is. The retirement part of fence-based resource management
-/// ([`crate::fenced`]): tagged with [`fence_mark`], dropped by [`bury`].
+/// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    let started = fence_mark();
+    // (Those the title made and the host has not begun get the next numbers.)
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -664,7 +655,8 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let started = fence_mark();
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -680,8 +672,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 /// were page faults in memory nothing of ours named any more, at no command
 /// in particular. Objects let go while nothing runs wait as well: lists
 /// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
-/// Memory of [`crate::fenced`] waits as long.
-pub(crate) fn bury_lag() -> u64 {
+fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
         let default = if crate::residency::limited_host_ram() || crate::residency::is_32gb_host() {
@@ -2270,67 +2261,51 @@ struct Chunk {
 // written only by the list that holds the chunk.
 unsafe impl Send for Chunk {}
 
-/// A list's scratch memory: slabs cut from the fence-based ring
-/// ([`crate::fenced`]), handed out front to back (the one in use and the
-/// bytes used in it), and requests too big for a slab, each a lease of its
-/// own. A list takes a slab when it first needs one, a small one first, and
-/// gives all of them back when it is reset or dropped. Before, lists took
-/// upload buffers of 4 MiB each (a small one first) and kept up to 128 MiB
-/// of them (1 GiB with [`keep_freed`]) while no list held them; with ray
-/// tracing on those 4 MiB buffers were refused (0x8007000E) on 16 GB PCs.
+/// Upload chunks handed out front to back: the chunks (each with its
+/// bytes), the one in use and the bytes used in it.
 #[derive(Default)]
 struct Scratch {
-    slabs: Vec<crate::fenced::Lease>,
-    big: Vec<crate::fenced::Lease>,
+    chunks: Vec<(Chunk, u64)>,
     current: usize,
     used: u64,
 }
 
-impl Scratch {
-    /// Every lease back to the ring, used by work up to `tag`.
-    fn give(&mut self, tag: crate::fenced::Tag) {
-        let slabs = std::mem::take(&mut self.slabs);
-        let big = std::mem::take(&mut self.big);
-        let bytes: u64 = slabs.iter().chain(&big).map(crate::fenced::Lease::len).sum();
-        ALIVE[1].fetch_sub((slabs.len() + big.len()) as u64, Ordering::Relaxed);
-        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-        for lease in slabs.into_iter().chain(big) {
-            lease.give(tag);
-        }
-        (self.current, self.used) = (0, 0);
-    }
-
-    /// Holds `lease`: a slab, or a request of its own.
-    fn hold(&mut self, lease: crate::fenced::Lease, slab: bool) {
-        ALIVE[1].fetch_add(1, Ordering::Relaxed);
-        ALIVE[2].fetch_add(lease.len(), Ordering::Relaxed);
-        if slab {
-            self.slabs.push(lease);
-        } else {
-            self.big.push(lease);
-        }
-    }
-}
+// SAFETY: the chunk pointers are persistent mappings of upload buffers.
+unsafe impl Send for Scratch {}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        // Not known to have run: after the work begun so far.
-        self.give(crate::fenced::Tag::mark());
+        give_chunks(std::mem::take(&mut self.chunks));
     }
 }
 
-/// The most bytes of a slab: requests of more are leases of their own.
-const SCRATCH_CHUNK: u64 = 1 << 20;
-/// A list's first slab: most lists put a few constants or a rectangle's
-/// corners there. Each next one is twice the one before, to
-/// [`SCRATCH_CHUNK`].
-const SCRATCH_FIRST: u64 = 64 << 10;
+const SCRATCH_CHUNK: u64 = 4 << 20;
+/// A list's first chunk when the chunks are shared ([`scratch_pool`]): most
+/// lists put a few constants or a rectangle's corners there, and every
+/// list that did took 4 MiB of the PC's memory for it.
+const SCRATCH_FIRST: u64 = 256 << 10;
+/// The most bytes of chunks kept while no list holds them.
+const SPARE_MOST: u64 = 128 << 20;
+/// The same with [`keep_freed`].
+const SPARE_KEPT: u64 = 1 << 30;
+
+/// Whether lists share their scratch chunks: a list takes a chunk when it
+/// first needs one, a small one first, and gives all of them back when it
+/// is reset or dropped, for the next list. Before, a list kept every chunk
+/// it ever took (4 MiB each) for as long as it lived, used or not, and the
+/// host lists of held submissions, which live for one submission, each
+/// made theirs anew: some 57 upload buffers of 4 MiB made, zeroed and
+/// freed per frame of gameplay (run 60).
+/// `VICTORY_SCRATCH_POOL=0`: chunks of 4 MiB kept by their list, as before.
+fn scratch_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
+}
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
-/// for one of the same size once the work that may still use them is done
-/// (each with its fence tag, [`crate::fenced::Tag`]).
+/// for one of the same size.
 struct Spare<T> {
-    kept: Vec<(T, u64, crate::fenced::Tag)>,
+    kept: Vec<(T, u64)>,
     bytes: u64,
 }
 
@@ -2339,48 +2314,151 @@ impl<T> Spare<T> {
         Spare { kept: Vec::new(), bytes: 0 }
     }
 
-    /// A kept thing of `size` bytes whose tag passed, the one given last.
+    /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let now = crate::fenced::Now::read();
-        let at = self.kept.iter().rposition(|(_, s, tag)| *s == size && tag.passed(now))?;
+        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
     }
 
-    /// Keeps `thing` (`size` bytes, used by work up to `tag`) unless that
-    /// takes the kept bytes past `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64, tag: crate::fenced::Tag) -> Option<T> {
+    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
+    /// `most`: then it comes back.
+    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
         if self.bytes + size > most {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size, tag));
+        self.kept.push((thing, size));
         None
     }
 }
 
-/// Lets go of the spare buffers kept idle (host copies' exact buffers and
-/// read backs), when the system is short of memory or the fence-based ring
-/// was refused a page ([`crate::fenced::let_go_spare`]).
-pub(crate) fn trim_spare_buffers() {
-    let freed_exact: Vec<(Chunk, u64, crate::fenced::Tag)> = {
-        let mut spare = SPARE_EXACT.lock().unwrap_or_else(|e| e.into_inner());
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
-    };
-    let freed_readback: Vec<(ID3D12Resource, u64, crate::fenced::Tag)> = {
-        let mut spare = SPARE_READBACK.lock().unwrap_or_else(|e| e.into_inner());
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
-    };
-    // Some may still be read by work in the air.
-    for (chunk, _, _) in freed_exact {
-        retire_resource(chunk.buffer);
+/// Scratch chunks no list holds.
+static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
+fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+    if scratch_pool()
+        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+    {
+        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+        ALIVE[5].fetch_add(1, Ordering::Relaxed);
+        return Some(chunk);
     }
-    for (buffer, _, _) in freed_readback {
-        retire_resource(buffer);
-    }
+    let (buffer, data) = host.upload_buffer(size)?;
+    name(&buffer, || "list scratch".into());
+    ALIVE[1].fetch_add(1, Ordering::Relaxed);
+    ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    Some(Chunk {
+        buffer,
+        data: data as usize,
+    })
 }
+
+/// A list is done with `chunks` (it was reset after its submissions ran,
+/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
+/// without the pool.
+fn give_chunks(chunks: Vec<(Chunk, u64)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, size) in chunks {
+            let back = if scratch_pool() {
+                let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+                spare.give(chunk, size, limit)
+            } else {
+                Some(chunk)
+            };
+            match back {
+                None => {
+                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
+                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
+                }
+                Some(chunk) => {
+                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                    freed.push(chunk);
+                }
+            }
+        }
+    }
+    // Freed outside the lock.
+    drop(freed);
+}
+
+/// Lets go of the scratch chunks kept idle, when the system is short of
+/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
+fn trim_spare_chunks() {
+    let freed_shared: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE_SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.kept.is_empty() {
+            Vec::new()
+        } else {
+            spare.bytes = 0;
+            std::mem::take(&mut spare.kept)
+        }
+    };
+    let freed_upload: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.kept.is_empty() {
+            Vec::new()
+        } else {
+            spare.bytes = 0;
+            std::mem::take(&mut spare.kept)
+        }
+    };
+    let freed_exact: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE_EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.kept.is_empty() {
+            Vec::new()
+        } else {
+            spare.bytes = 0;
+            std::mem::take(&mut spare.kept)
+        }
+    };
+    let freed_readback: Vec<(ID3D12Resource, u64)> = {
+        let mut spare = SPARE_READBACK.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.kept.is_empty() {
+            Vec::new()
+        } else {
+            spare.bytes = 0;
+            std::mem::take(&mut spare.kept)
+        }
+    };
+    drop(freed_shared);
+    drop(freed_upload);
+    drop(freed_exact);
+    drop(freed_readback);
+    let freed: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.kept.is_empty() {
+            return;
+        }
+        spare.bytes = 0;
+        std::mem::take(&mut spare.kept)
+    };
+    let count = freed.len() as u64;
+    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    drop(freed);
+}
+
+/// Minimum bucket size for pooled [`HostList::upload`] buffers (64 KiB).
+const UPLOAD_POOL_MIN: u64 = 64 << 10;
+/// Maximum bucket size for pooled [`HostList::upload`] buffers (16 MiB);
+/// larger allocations use unpooled buffers.
+const UPLOAD_POOL_MAX: u64 = 16 << 20;
+/// Idle upload-buffer pool cap on normal hosts (256 MiB).
+const UPLOAD_SPARE_MOST: u64 = 256 << 20;
+/// Idle upload-buffer pool cap on <= 32 GiB hosts (`limited_host_ram`).
+const UPLOAD_SPARE_LIMITED: u64 = 96 << 20;
 
 const EXACT_POOL_MIN: u64 = 256;
 const EXACT_POOL_MAX: u64 = 16 << 20;
@@ -2391,15 +2469,25 @@ const READBACK_POOL_MIN: u64 = 4 << 10;
 const READBACK_POOL_MAX: u64 = 4 << 20;
 const READBACK_SPARE_MAX: u64 = 16 << 20;
 
-/// Whether host copies' exact buffers and read backs are kept for reuse
-/// once let go, instead of a fresh committed buffer each time
-/// (`VICTORY_UPLOAD_POOL=0`: not). Lists' upload memory is cut from the
-/// fence-based ring ([`crate::fenced`]) either way.
+/// Whether [`HostList::upload`] reuses completed upload/shared buffers
+/// instead of creating and mapping a fresh committed buffer on every copy
+/// (`VICTORY_UPLOAD_POOL=0`: disabled).
 fn upload_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Rounds `size` up to the power-of-two pool bucket (`64 KiB..=16 MiB`), or
+/// `None` if zero or above `UPLOAD_POOL_MAX`.
+fn upload_pool_bucket(size: u64) -> Option<u64> {
+    if size == 0 || size > UPLOAD_POOL_MAX {
+        return None;
+    }
+    Some(size.max(UPLOAD_POOL_MIN).next_power_of_two())
+}
+
+static SPARE_SHARED: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+static SPARE_UPLOAD: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 static SPARE_EXACT: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 static SPARE_READBACK: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
 
@@ -2410,10 +2498,9 @@ fn pool_bucket(size: u64, min: u64, max: u64) -> Option<u64> {
     Some(size.max(min).next_power_of_two())
 }
 
-/// Takes a shared buffer for `crate::shadow::exact` from the idle pool (one
-/// whose fence passed) or allocates a fresh resident, mapped one. Returns
-/// `(buffer, data, bucket)`, where `bucket == 0` marks unpooled oversized
-/// allocations.
+/// Takes a shared buffer for `crate::shadow::exact` from the idle pool or
+/// allocates a fresh resident, mapped one. Returns `(buffer, data, bucket)`,
+/// where `bucket == 0` marks unpooled oversized allocations.
 pub(crate) fn take_exact_shared(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
     if upload_pool()
         && let Some(bucket) = pool_bucket(size, EXACT_POOL_MIN, EXACT_POOL_MAX)
@@ -2428,12 +2515,11 @@ pub(crate) fn take_exact_shared(host: &Host, size: u64) -> Option<(ID3D12Resourc
     Some((buffer, data, 0))
 }
 
-/// Returns an evicted `crate::shadow::exact` shared buffer to the idle pool,
-/// tagged with the work begun so far: lists in the air may still read it
-/// (dropped after them when over the cap).
+/// Returns an evicted `crate::shadow::exact` shared buffer to the idle pool
+/// (or drops it immediately when over the cap).
 pub(crate) fn give_exact_shared(buffer: ID3D12Resource, data: *mut u8, bucket: u64) {
     if !upload_pool() || bucket == 0 || bucket > EXACT_POOL_MAX {
-        retire_resource(buffer);
+        drop(buffer);
         return;
     }
     let limit = if crate::residency::limited_host_ram() || crate::residency::is_32gb_host() {
@@ -2448,10 +2534,8 @@ pub(crate) fn give_exact_shared(buffer: ID3D12Resource, data: *mut u8, bucket: u
     let rejected = SPARE_EXACT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .give(chunk, bucket, limit, crate::fenced::Tag::mark());
-    if let Some(chunk) = rejected {
-        retire_resource(chunk.buffer);
-    }
+        .give(chunk, bucket, limit);
+    drop(rejected);
 }
 
 /// Takes a read-back buffer for `crate::texback` from the idle pool or
@@ -2470,8 +2554,7 @@ pub(crate) fn take_read_back_buffer(host: &Host, size: u64) -> Option<(ID3D12Res
     Some((buffer, 0))
 }
 
-/// Returns a landed `crate::texback` read-back buffer to the idle pool (the
-/// card is done with it: its copy landed).
+/// Returns a landed `crate::texback` read-back buffer to the idle pool.
 pub(crate) fn give_read_back_buffer(buffer: ID3D12Resource, bucket: u64) {
     if !upload_pool() || bucket == 0 || bucket > READBACK_POOL_MAX {
         drop(buffer);
@@ -2480,8 +2563,72 @@ pub(crate) fn give_read_back_buffer(buffer: ID3D12Resource, bucket: u64) {
     let rejected = SPARE_READBACK
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .give(buffer, bucket, READBACK_SPARE_MAX, crate::fenced::Tag::RAN);
+        .give(buffer, bucket, READBACK_SPARE_MAX);
     drop(rejected);
+}
+
+/// Takes an upload/shared buffer of `bucket` bytes from the matching idle
+/// pool or allocates a new resident, mapped one.
+fn take_upload_chunk(host: &Host, bucket: u64, shared: bool) -> Option<Chunk> {
+    let pool = if shared { &SPARE_SHARED } else { &SPARE_UPLOAD };
+    if upload_pool()
+        && let Some(chunk) = pool.lock().unwrap_or_else(|e| e.into_inner()).take(bucket)
+    {
+        return Some(chunk);
+    }
+    let (buffer, data) = if shared {
+        host.shared_buffer(bucket)?
+    } else {
+        host.upload_buffer(bucket)?
+    };
+    name(&buffer, || format!("list upload pooled {bucket:#x}"));
+    Some(Chunk {
+        buffer,
+        data: data as usize,
+    })
+}
+
+/// Returns completed upload/shared buffers to the idle pool up to the RAM
+/// cap, dropping any excess outside the pool mutex.
+fn give_upload_chunks(chunks: Vec<(Chunk, u64, bool)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let enabled = upload_pool();
+    let limit = if crate::residency::limited_host_ram() || crate::residency::is_32gb_host() {
+        UPLOAD_SPARE_LIMITED
+    } else {
+        UPLOAD_SPARE_MOST
+    };
+    let mut freed = Vec::new();
+    let mut shared_chunks = Vec::new();
+    let mut upload_chunks = Vec::new();
+    for (chunk, size, shared) in chunks {
+        if !enabled || size > UPLOAD_POOL_MAX {
+            freed.push(chunk);
+        } else if shared {
+            shared_chunks.push((chunk, size));
+        } else {
+            upload_chunks.push((chunk, size));
+        }
+    }
+    if !shared_chunks.is_empty() {
+        let mut spare = SPARE_SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, size) in shared_chunks {
+            if let Some(rejected) = spare.give(chunk, size, limit) {
+                freed.push(rejected);
+            }
+        }
+    }
+    if !upload_chunks.is_empty() {
+        let mut spare = SPARE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, size) in upload_chunks {
+            if let Some(rejected) = spare.give(chunk, size, limit) {
+                freed.push(rejected);
+            }
+        }
+    }
+    drop(freed);
 }
 
 /// What the host keeps for copies in the card's own memory
