@@ -65,6 +65,22 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// The DXR 1.1 port's guided walks (`docs/dxr11-port.md`, piece 4): the
+/// root SRV `t<SLOT_SCENES>` in [`ROOT_CBV_SPACE`] lists the host top
+/// levels made from the title's: dword 0 how many (at most
+/// [`SCENES_MAX`]), then from byte 16 an entry of four dwords each: the
+/// title top level's address (low, high), its size in bytes, and the view
+/// heap slot of the host top level's view, with [`SCENE_COMPLETE`] when
+/// every instance's bottom level is in it. A node test of a node inside one
+/// of them traces the ray through the host one first (once a ray) and its
+/// box tests, there and in the bottom levels after, leave out what ends
+/// before the nearest hit.
+pub const SLOT_SCENES: u8 = 252;
+/// Entries of the [`SLOT_SCENES`] table a program looks at, at most.
+pub const SCENES_MAX: u32 = 16;
+/// In a [`SLOT_SCENES`] entry's slot dword: the host top level holds every
+/// instance (its walk may be guided).
+pub const SCENE_COMPLETE: u32 = 1 << 31;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -197,6 +213,22 @@ pub(crate) struct Geometry {
 /// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Whether node tests over title memory are guided by the host's top
+/// levels ([`SLOT_SCENES`]): only once the host binds that table, so off
+/// until it does. Shaders translated while it is set read the table;
+/// the host's caches of translated shaders must tell the two apart.
+static GUIDED_WALKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`GUIDED_WALKS`].
+pub fn set_guided_walks(on: bool) {
+    GUIDED_WALKS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`GUIDED_WALKS`].
+pub fn guided_walks() -> bool {
+    GUIDED_WALKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
@@ -297,6 +329,8 @@ pub(crate) struct Shader {
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
+    /// The guided walks' per-thread state ([`SLOT_SCENES`]), once made.
+    pub walk_state: Option<V>,
     main: V,
     pub entry: usize,
 }
@@ -350,6 +384,7 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             lds: None,
+            walk_state: None,
             main,
             entry,
         }

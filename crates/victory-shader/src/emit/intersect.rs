@@ -39,6 +39,36 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The tests' say over [`crate::emit::guided_walks`] (none: the
+    /// host's switch).
+    pub(in crate::emit) static TEST_GUIDED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether this node test over title memory is guided ([`SLOT_SCENES`]).
+fn guided() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GUIDED.get() {
+        return on;
+    }
+    crate::emit::guided_walks()
+}
+
+/// Dwords of the guided walks' per-thread state: the ray last traced
+/// through a host top level (origin and direction bits), the extent it was
+/// traced to, which entry of [`SLOT_SCENES`] (all ones: none yet), and the
+/// floor it gave.
+const STATE: u32 = 9;
+const STATE_EXTENT: u32 = 6;
+const STATE_SCENE: u32 = 7;
+const STATE_FLOOR: u32 = 8;
+/// What the floor keeps below the host's nearest hit: the title's walk
+/// tests boxes in the instance's space after its own transform, and the
+/// host's distance is its own hardware's.
+const FLOOR_SHARE: f32 = 0.999;
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -176,6 +206,10 @@ impl<'a> Lower<'a> {
         };
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
+        let floor = match at {
+            NodeAt::Memory { low, high, .. } if guided() => Some(self.bvh_floor(low, high, &ray)),
+            _ => None,
+        };
         let head = self.cur;
         let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
@@ -191,7 +225,7 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        let boxes = self.bvh_boxes(at, kind, &ray, sort, floor);
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
@@ -330,9 +364,207 @@ impl<'a> Lower<'a> {
         self.split64(a)
     }
 
+    /// `n` dwords (1-4) of the raw buffer `handle` at `byte`, in `block`.
+    fn table_dwords(&mut self, block: usize, handle: V, byte: V, n: u32) -> Vec<V> {
+        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let r = self.s.op(
+            block,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[handle, byte, undef, mask, align],
+        );
+        let cur = std::mem::replace(&mut self.cur, block);
+        let out = (0..n)
+            .map(|k| {
+                let f = self.s.m.extract(block, r, k);
+                self.as_int(f)
+            })
+            .collect();
+        self.cur = cur;
+        out
+    }
+
+    /// The guided walks' per-thread state ([`STATE`] dwords), made and set
+    /// in the entry block the first time: no scene yet, floor 0.
+    fn walk_state(&mut self) -> V {
+        if let Some(g) = self.s.walk_state {
+            return g;
+        }
+        let i32t = self.s.t.i32;
+        let array = self.s.m.array(STATE, i32t);
+        let g = self.s.m.private_global("walk", array);
+        let e = self.s.entry;
+        for k in 0..STATE {
+            let at = self.s.m.i32(k);
+            let p = self.s.m.element(e, g, at);
+            let v = self.s.m.i32(if k == STATE_SCENE { u32::MAX } else { 0 });
+            self.s.m.store(e, p, v);
+        }
+        self.s.walk_state = Some(g);
+        g
+    }
+
+    fn state_at(&mut self, block: usize, k: u32) -> V {
+        let g = self.walk_state();
+        let at = self.s.m.i32(k);
+        self.s.m.element(block, g, at)
+    }
+
+    /// The floor of a guided walk's box tests (`SLOT_SCENES`), for a node
+    /// at title address `low`/`high`.
+    ///
+    /// A node inside one of the host's top levels is a node of a trace's
+    /// top level, tested with the ray in the world: the first such test of
+    /// a ray (or of a longer extent) traces it through the host top level,
+    /// every triangle a ray could take, as opaque, no mask; the floor is
+    /// a little short of the nearest hit (none: infinity, every box left
+    /// out). The title's walk can accept no triangle before it, so a box the
+    /// ray leaves before it holds nothing the walk would keep; the title's
+    /// own code still finds and takes the hit from its own nodes. A node
+    /// elsewhere (a bottom level, the ray moved into its instance; the
+    /// parameter along the ray is the same there) takes the floor of the
+    /// last trace. A host top level not holding every instance yet gives a
+    /// floor of 0, the walk as it was.
+    fn bvh_floor(&mut self, low: V, high: V, ray: &Ray) -> V {
+        use crate::emit::shader::{SCENE_COMPLETE, SCENES_MAX, SLOT_SCENES, ray_query};
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        self.walk_state();
+        let scenes = self.s.root_srv_handle(SLOT_SCENES);
+        let pre = self.cur;
+        let (zero, none) = (self.s.m.i32(0), self.s.m.i32(u32::MAX));
+        let count = self.table_dwords(pre, scenes, zero, 1)[0];
+        let most = self.s.m.i32(SCENES_MAX);
+        let fewer = self.s.m.cmp(pre, pred::IULT, count, most);
+        let count = self.s.m.select(pre, fewer, count, most);
+        let address = self.join64(low, high);
+        self.s.flags |= flags::INT64;
+
+        // Which host top level holds the node: a look at each entry.
+        let (head, body, after) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(head));
+        let k = self.s.m.phi(head, i32t);
+        let found = self.s.m.phi(head, i32t);
+        let slot = self.s.m.phi(head, i32t);
+        let more = self.s.m.cmp(head, pred::IULT, k, count);
+        let open = self.s.m.cmp(head, pred::EQ, found, none);
+        let more = self.s.m.bin(head, Bin::And, more, open);
+        self.s.m.terminate(head, Term::CondBr(more, body, after));
+        self.cur = body;
+        let (k16, one) = (self.s.m.i32(16), self.s.m.i32(1));
+        let byte = self.s.m.bin(body, Bin::Mul, k, k16);
+        let byte = self.s.m.bin(body, Bin::Add, byte, k16);
+        let e = self.table_dwords(body, scenes, byte, 4);
+        let base = self.join64(e[0], e[1]);
+        let size = self.join64(e[2], zero);
+        let into = self.s.m.bin(body, Bin::Sub, address, base);
+        let inside = self.s.m.cmp(body, pred::IULT, into, size);
+        let found_next = self.s.m.select(body, inside, k, found);
+        let slot_next = self.s.m.select(body, inside, e[3], slot);
+        let k_next = self.s.m.bin(body, Bin::Add, k, one);
+        self.s.m.terminate(body, Term::Br(head));
+        self.s.m.set_phi(k, vec![(zero, pre), (k_next, body)]);
+        self.s.m.set_phi(found, vec![(none, pre), (found_next, body)]);
+        self.s.m.set_phi(slot, vec![(zero, pre), (slot_next, body)]);
+
+        // In a top level: the same ray as the last trace, or a new one.
+        let (top, compute, trace, store, join) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        let is_top = self.s.m.cmp(after, pred::NE, found, none);
+        self.s.m.terminate(after, Term::CondBr(is_top, top, join));
+        self.cur = top;
+        let key: Vec<V> = ray
+            .origin
+            .iter()
+            .chain(&ray.direction)
+            .map(|&f| self.as_int(f))
+            .collect();
+        let mut same = self.s.m.bool(true);
+        for (n, &k) in key.iter().enumerate() {
+            let p = self.state_at(top, n as u32);
+            let was = self.s.m.load(top, p);
+            let eq = self.s.m.cmp(top, pred::EQ, k, was);
+            same = self.s.m.bin(top, Bin::And, same, eq);
+        }
+        let p = self.state_at(top, STATE_EXTENT);
+        let was = self.s.m.load(top, p);
+        let was = self.as_float(was);
+        let within = self.s.m.cmp(top, pred::OLE, ray.extent, was);
+        same = self.s.m.bin(top, Bin::And, same, within);
+        let p = self.state_at(top, STATE_SCENE);
+        let was = self.s.m.load(top, p);
+        let eq = self.s.m.cmp(top, pred::EQ, found, was);
+        same = self.s.m.bin(top, Bin::And, same, eq);
+        self.s.m.terminate(top, Term::CondBr(same, join, compute));
+
+        // A new ray: traced through the host top level if it is whole.
+        self.cur = compute;
+        let complete = self.s.m.i32(SCENE_COMPLETE);
+        let whole = self.s.m.bin(compute, Bin::And, slot, complete);
+        let whole = self.s.m.cmp(compute, pred::NE, whole, zero);
+        let fzero = self.s.m.f32(0);
+        let forward = self.s.m.cmp(compute, pred::OGE, ray.extent, fzero);
+        let go = self.s.m.bin(compute, Bin::And, whole, forward);
+        self.s.m.terminate(compute, Term::CondBr(go, trace, store));
+        self.cur = trace;
+        let index = self.s.m.i32(!SCENE_COMPLETE);
+        let index = self.s.m.bin(trace, Bin::And, slot, index);
+        let structure = self.s.acceleration_structure(trace, index, true);
+        let query = self.s.ray_query(trace, 0);
+        // RAY_FLAG_FORCE_OPAQUE: every triangle is taken where it is met.
+        let (opaque, mask) = (self.s.m.i32(1), self.s.m.i32(0xff));
+        let [ox, oy, oz] = ray.origin;
+        let [dx, dy, dz] = ray.direction;
+        self.s.ray_query_trace(
+            trace,
+            query,
+            structure,
+            opaque,
+            mask,
+            [ox, oy, oz, fzero, dx, dy, dz, ray.extent],
+        );
+        self.s.ray_query_proceed(trace, query);
+        let status = self.s.ray_query_state(trace, query, ray_query::COMMITTED_STATUS, i32t);
+        let t = self.s.ray_query_state(trace, query, ray_query::COMMITTED_T, f32t);
+        let hit = self.s.m.cmp(trace, pred::NE, status, zero);
+        let share = self.s.m.f32(FLOOR_SHARE.to_bits());
+        let short = self.s.m.bin(trace, Bin::Mul, t, share);
+        let infinity = self.s.m.f32(f32::INFINITY.to_bits());
+        let traced = self.s.m.select(trace, hit, short, infinity);
+        self.s.m.terminate(trace, Term::Br(store));
+        self.cur = store;
+        let floor = self.s.m.phi(store, f32t);
+        self.s.m.set_phi(floor, vec![(traced, trace), (fzero, compute)]);
+        for (n, &k) in key.iter().enumerate() {
+            let p = self.state_at(store, n as u32);
+            self.s.m.store(store, p, k);
+        }
+        let extent = self.as_int(ray.extent);
+        for (k, v) in [(STATE_EXTENT, extent), (STATE_SCENE, found), (STATE_FLOOR, self.as_int(floor))] {
+            let p = self.state_at(store, k);
+            self.s.m.store(store, p, v);
+        }
+        self.s.m.terminate(store, Term::Br(join));
+
+        // The floor of the last trace (0 before any).
+        self.cur = join;
+        let p = self.state_at(join, STATE_FLOOR);
+        let floor = self.s.m.load(join, p);
+        self.as_float(floor)
+    }
+
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
-    /// current block and leaves `self.cur` at the block it ends in.
-    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
+    /// current block and leaves `self.cur` at the block it ends in. With a
+    /// `floor` (a guided walk, [`Lower::bvh_floor`]), a box the ray leaves
+    /// before it is not entered, as if the ray began there.
+    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool, floor: Option<V>) -> [V; 4] {
         let head = self.cur;
         let children = self.bvh_node_words(at, None, 0, 4);
         let k5 = self.s.m.i32(5);
@@ -430,7 +662,7 @@ impl<'a> Lower<'a> {
             let enter = self.binary(35, enter, near[2]);
             let leave = self.binary(36, far[0], far[1]);
             let leave = self.binary(36, leave, far[2]);
-            let from = self.binary(35, enter, fzero);
+            let from = self.binary(35, enter, floor.unwrap_or(fzero));
             // Ordered compares: a NaN anywhere is a miss.
             let through = self.s.m.cmp(c, pred::OGE, leave, from);
             let before = self.s.m.cmp(c, pred::OLT, enter, ray.extent);

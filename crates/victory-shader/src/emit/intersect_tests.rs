@@ -15,7 +15,7 @@
 //! through the directory, which is only checked to lower and validate.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
-use super::lower::intersect::TEST_MEMORY;
+use super::lower::intersect::{TEST_GUIDED, TEST_MEMORY};
 use super::{HostShader, lower, validator};
 use crate::bvh::{self, Ray, tests as nodes};
 use crate::native::{
@@ -482,6 +482,22 @@ fn expected(scene: &Scene, case: &Case, sort: bool) -> [u32; 4] {
 }
 
 /// Sets the tests' title memory for this thread until dropped.
+/// Node tests guided ([`TEST_GUIDED`]) while it lives, or not.
+struct Guided;
+
+impl Guided {
+    fn new(on: bool) -> Self {
+        TEST_GUIDED.set(Some(on));
+        Self
+    }
+}
+
+impl Drop for Guided {
+    fn drop(&mut self) {
+        TEST_GUIDED.set(None);
+    }
+}
+
 struct Memory;
 
 impl Memory {
@@ -502,6 +518,15 @@ impl Drop for Memory {
 /// the reference. `pointers` is what node pointers count from, in bytes
 /// before the first node.
 fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
+    run_with(wide, descriptor, pointers, sort, None);
+}
+
+/// [`run`]; with `scenes`, the program is a guided walk's ([`TEST_GUIDED`])
+/// and `scenes` its host top levels' table (`SLOT_SCENES`), which must
+/// leave every result as it was. A device that cannot make the guided
+/// program's pipeline (no ray tracing tier 1.1) is skipped.
+fn run_with(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool, scenes: Option<&[u32]>) {
+    let _guided = Guided::new(scenes.is_some());
     let (shader, res) = build(wide, descriptor).expect("the program lowers");
     assert_eq!(res.bvh.len(), 1);
     let (scene, batches) = scene();
@@ -549,9 +574,14 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
             eprintln!("no SM 6.6 {label} device; skipped");
             continue;
         };
-        let (root, pso) = host
-            .compute_pipeline(&shader)
-            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let (root, pso) = match host.compute_pipeline(&shader) {
+            Ok(made) => made,
+            Err(e) if scenes.is_some() => {
+                eprintln!("{label}: no pipeline for the guided program ({e}); skipped");
+                continue;
+            }
+            Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
+        };
         for (b, batch) in batches.iter().enumerate() {
             let data = buffer(&scene, batch, pointers);
             let out = host
@@ -559,7 +589,19 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
                     &root,
                     &pso,
                     &Dispatch {
-                        roots: vec![(0, Root::Constants(vec![0; 5]))],
+                        roots: match scenes {
+                            None => vec![(0, Root::Constants(vec![0; 5]))],
+                            Some(table) => vec![
+                                (0, Root::Constants(vec![0; 5])),
+                                (
+                                    1,
+                                    Root::View {
+                                        srv: true,
+                                        data: table.to_vec(),
+                                    },
+                                ),
+                            ],
+                        },
                         views: &[
                             View::Buffer {
                                 data: &data,
@@ -857,4 +899,147 @@ fn mask_operations_on_a_joined_number_give_the_number() {
     if ran == 0 {
         eprintln!("not run on a device; lowered only");
     }
+}
+
+#[test]
+fn a_guided_node_test_lowers_and_validates_with_its_table_and_ray_query() {
+    let _memory = Memory::at(BASE);
+    let _guided = Guided::new(true);
+    let (shader, _) = build(true, WHOLE).expect("the guided program lowers");
+    assert!(shader.root_srvs.contains(&super::SLOT_SCENES));
+    let c = crate::dxbc::Container::parse(&shader.dxil).unwrap();
+    let sfi0 = u64::from_le_bytes(
+        c.part(crate::FourCC::SFI0)
+            .unwrap()
+            .data
+            .try_into()
+            .unwrap(),
+    );
+    assert_ne!(sfi0 & 0x10_0000, 0, "SFI0 {sfi0:#x}: no ray tracing tier 1.1");
+    // Unguided, the same program has neither.
+    drop(_guided);
+    let (plain, _) = build(true, WHOLE).unwrap();
+    assert!(!plain.root_srvs.contains(&super::SLOT_SCENES));
+}
+
+#[test]
+fn a_guided_node_test_with_nothing_to_go_by_gives_what_it_gave() {
+    let _memory = Memory::at(BASE);
+    let nodes = BASE + u64::from(NODES);
+    // No host top level: every node is a bottom level's, floor 0.
+    run_with(true, WHOLE, nodes, true, Some(&[0, 0, 0, 0]));
+    // One holding every node but not whole yet: no trace, floor 0.
+    let table = [1, 0, 0, 0, nodes as u32, (nodes >> 32) as u32, 1 << 20, 5];
+    run_with(true, WHOLE, nodes, true, Some(&table));
+}
+
+#[test]
+fn a_guided_node_test_skips_the_boxes_before_the_hosts_nearest_hit_on_the_card() {
+    let _memory = Memory::at(BASE);
+    let _guided = Guided::new(true);
+    let (shader, _) = build(true, WHOLE).expect("the guided program lowers");
+    // One top-level box node, four boxes along z; one host triangle at
+    // z = 6 across the z axis.
+    let along = |z: f32| [-1.0, -1.0, z, 1.0, 1.0, z + 1.0];
+    let boxes = [along(1.0), along(4.0), along(8.0), along(12.0)];
+    let ids = [0x105, 0x20c, 0x304, 0x400];
+    let mut s = Scene::new();
+    let node = s.add(nodes::box32(ids, boxes), 32);
+    let triangles = [[[-0.5, -0.5, 6.0], [0.5, -0.5, 6.0], [0.0, 0.5, 6.0]]];
+    let nodes_at = BASE + u64::from(NODES);
+    let table = [
+        1,
+        0,
+        0,
+        0,
+        nodes_at as u32,
+        (nodes_at >> 32) as u32,
+        4 * s.words.len() as u32,
+        2 | super::SCENE_COMPLETE,
+    ];
+    // What the game's walk keeps of each ray: the boxes the reference
+    // finds with those before the host's hit switched off (all of them
+    // when the host finds nothing in the extent).
+    let off = [f32::NAN; 6];
+    let keep = |on: [bool; 4]| {
+        let kept: [[f32; 6]; 4] = std::array::from_fn(|k| if on[k] { boxes[k] } else { off });
+        nodes::box32(ids, kept)
+    };
+    let cases: Vec<(Ray, [bool; 4])> = vec![
+        // Hit at t 6: C and D.
+        (Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0), [false, false, true, true]),
+        // Past the triangle's edge: nothing for the host, nothing kept.
+        (Ray::new([0.9, 0.9, 0.0], [0.0, 0.0, 1.0], 100.0), [false; 4]),
+        // The extent ends before the triangle: A alone unguided, nothing
+        // guided.
+        (Ray::new([0.0; 3], [0.0, 0.0, 1.0], 3.0), [false; 4]),
+        // Back along z from 20, hit at t 14: B and A.
+        (Ray::new([0.0, 0.0, 20.0], [0.0, 0.0, -1.0], 100.0), [true, true, false, false]),
+    ];
+    let batch: Vec<Case> = cases.iter().map(|(r, _)| Some((node, 5, *r))).collect();
+    let want: Vec<[u32; 4]> = cases
+        .iter()
+        .map(|(r, on)| bvh::intersect(&keep(*on), 5, r, true))
+        .collect();
+    // The guidance must change something: unguided, every case finds a box
+    // the guided walk does not.
+    for ((r, _), w) in cases.iter().zip(&want) {
+        assert_ne!(bvh::intersect(&s.node(node), 5, r, true), *w, "{r:?}");
+    }
+    let data = buffer(&s, &batch, nodes_at);
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = match host.compute_pipeline(&shader) {
+            Ok(made) => made,
+            Err(e) => {
+                eprintln!("{label}: no pipeline for the guided program ({e}); skipped");
+                continue;
+            }
+        };
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(vec![0; 5])),
+                        (
+                            1,
+                            Root::View {
+                                srv: true,
+                                data: table.to_vec(),
+                            },
+                        ),
+                    ],
+                    views: &[
+                        View::Buffer {
+                            data: &data,
+                            stride: Stride::Raw,
+                        },
+                        View::RawUav(4 * THREADS),
+                        View::Structure(&triangles),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        for (t, w) in want.iter().enumerate() {
+            let got = &out[0][4 * t..4 * t + 4];
+            assert_eq!(got, w, "{label}, case {t}: {:?}", cases[t].0);
+        }
+        // Threads past the cases are masked out.
+        for t in cases.len()..THREADS as usize {
+            assert_eq!(out[0][4 * t..4 * t + 4], BEFORE, "{label}, thread {t}");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no device ran the guided program");
 }

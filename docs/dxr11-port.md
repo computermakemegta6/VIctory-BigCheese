@@ -77,10 +77,63 @@ done and measured.
    instance index and id, primitive index and the title's node pointer
    agree, the moving one alone is built again. Not yet: compaction of the
    static ones, refits instead of rebuilds, a cap on the memory they take.
-4. **The traversal in the trace programs**: the translator finds each
-   program's walk (the loop around `image_bvh*_intersect_ray`, with its
-   stack in shared memory) and puts one `RayQuery` in its place, then gives
-   the loop's results as the title's walk would have left them.
+4. **The traversal in the trace programs** (shader side done, not hooked
+   in; `emit::set_guided_walks`, off): a *guided walk*. Replacing each
+   program's loop would mean mapping what every loop leaves in its
+   registers. Instead, the title's walk stays as it is, and one `RayQuery`
+   tells it where it can stop. At the first node test of a ray in a host
+   top level, the program traces the ray through that top level
+   (`RAY_FLAG_FORCE_OPAQUE`, mask 0xff, t from 0 to the ray's extent). A
+   hit at t gives a floor of t * 0.999; a miss gives +inf. From then on,
+   every box test of that ray (top and bottom levels) enters a box at
+   `max(enter, floor)` instead of `max(enter, 0)`, so boxes the ray leaves
+   before the floor are not walked. The walk still finds and accepts its
+   own triangles, with its own mask, culling and alpha, so what it leaves
+   is what it would have left. This is safe because the host top level
+   holds every triangle the walk could accept (no mask, no culling, every
+   triangle opaque), so nothing the walk accepts lies before the host's
+   nearest hit. A ray's t is the same in a bottom level's space (the
+   instance's map is affine), so one floor serves the whole walk.
+   - **The table** (`SLOT_SCENES`, a root SRV): dword 0 is the count (at
+     most `SCENES_MAX`). Entries of four dwords start at byte 16: base
+     (two dwords), size in bytes, and the heap slot of the host top
+     level's view, with `SCENE_COMPLETE` set once every bottom level it
+     reaches has a host structure. A node test inside an entry is a top
+     level's. A node test outside every entry is taken for a bottom level
+     and keeps the last floor.
+   - **The per-thread state**: an internal global of nine dwords. It holds
+     the ray (origin, direction, extent), the entry and the floor. The
+     state is new when the ray, the entry, or a longer extent tells a new
+     ray. An incomplete entry gives floor 0, as an unguided walk.
+   - **Tests**: `emit/intersect_tests.rs`. The guided program validates
+     with its table and tier 1.1. With an empty table or an incomplete
+     entry, every node test of the reference set gives what it gave
+     (card and WARP). With a host top level of one triangle in front of a
+     box node of four boxes, it drops exactly the boxes before the hit,
+     both ways along the ray, and drops all of them on a miss or a short
+     extent (`a_guided_node_test_skips_the_boxes_before_the_hosts_nearest_
+     hit_on_the_card`, RX 9060 XT and WARP).
+   - **Not yet: the host side.** The host still needs to:
+     - bind the table at trace dispatches;
+     - put each `dxr::scene::Scene`'s top level in the view heap;
+     - run a `Scene` a frame for each top level;
+     - key the shader cache on `guided_walks()`;
+     - turn guidance on.
+   - **The open problem: which top levels.** The title never names them,
+     and a top level missing from the table is taken for a bottom level:
+     a thread that walked a listed top level and then a ray in an unlisted
+     one would keep a floor that is not that ray's. So the table must list
+     every top level the dispatch's programs walk, or none. Where the top
+     level's address comes from in the trace programs (a constant, a
+     descriptor in the title's heap, the top walk's first pointer) has to
+     be read from the saved programs of a run with the builder on
+     (`CS_LaserLightShadowRaytracing` first). Then the translator can
+     report it, or the host can read it.
+   - **Known gap:** a structure the title has written over (see Open
+     questions) is as broken in the host's copy. The superset holds only
+     for what the host could flatten; a triangle it left out could make
+     the floor too far. `Scene` counts what it left out, and an entry with
+     anything left out should stay incomplete.
 5. **Measure**, builder on, with and without the port, then decide whether
    it becomes the default.
 
