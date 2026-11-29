@@ -10349,13 +10349,16 @@ impl Meter {
                     let [copies, copied, mapped, card_sides, window_sides] = crate::shadow::memory_now();
                     let [rings, rings_free] = crate::fenced::page_bytes();
                     let (ram_used, ram_total, commit_used, commit_total) = panel::system_memory();
+                    let held = crate::shadow::idle_held();
                     tracing::info!(
                         "memory now: the card {} MB in use of a budget of {} MB: textures the title fills {} MB (blocks of \
                          textures {} MB, {} MB of them free), other textures {} MB, copies' card sides {} MB, windows' card \
                          sides {} MB, windows in card memory the CPU maps {} MB; the PC's memory the card uses {} MB: {} \
                          copies of title memory {} MB (not those the CPU maps on the card), texture staging {} MB, blocks \
-                         of staging {} MB, rings {} MB ({} MB free); the PC: {} of {} MB in use, {} of {} MB committed, \
-                         {} MB of it ours",
+                         of staging {} MB, rings {} MB ({} MB free), the rest {} MB; the PC: {} of {} MB in use, {} of {} \
+                         MB committed, {} MB of it ours, {} MB of ours in its memory (working set); idle copies only a slot \
+                         or a list holds: {} windows ({} MB in the PC's memory, {} MB in the card's the CPU maps), {} title \
+                         buffers ({} MB)",
                         mb(used),
                         mb(budget),
                         mb(filled),
@@ -10372,11 +10375,23 @@ impl Meter {
                         staging_blocks,
                         mb(rings),
                         mb(rings_free),
+                        mb(shared.saturating_sub(
+                            copied.saturating_sub(mapped)
+                                + crate::texture::live_staging_bytes()
+                                + (staging_blocks << 20)
+                                + rings
+                        )),
                         mb(ram_used),
                         mb(ram_total),
                         mb(commit_used),
                         mb(commit_total),
                         mb(panel::process_private_bytes()),
+                        mb(ram_sample().map_or(0, |sample| sample.0)),
+                        held[0],
+                        mb(held[1]),
+                        mb(held[2]),
+                        held[3],
+                        mb(held[4]),
                     );
                 }
                 {

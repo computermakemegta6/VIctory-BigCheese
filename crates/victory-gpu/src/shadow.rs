@@ -275,6 +275,19 @@ pub(crate) fn memory_now() -> [u64; 5] {
     ]
 }
 
+/// As of the last sweep, copies of title memory that nothing has used for a
+/// while and that only a descriptor slot (or a list not yet reset) still
+/// holds, so the sweep may not let them go: windows (a count, their bytes in
+/// the PC's memory, in the card's memory the CPU maps) and title buffers
+/// unused for 10 s (a count, their bytes). For the memory line: a slot the
+/// title wrote long ago keeps its copy alive while nothing draws with it.
+static IDLE_HELD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`IDLE_HELD`].
+pub(crate) fn idle_held() -> [u64; 5] {
+    std::array::from_fn(|i| IDLE_HELD[i].load(Ordering::Relaxed))
+}
+
 /// Local-VRAM buffer breakdown for the HUD: `[card_buffers_and_windows, bvh_arenas]`.
 pub(crate) fn vram_breakdown() -> [u64; 2] {
     let bvh = BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed);
@@ -3595,19 +3608,31 @@ pub(crate) fn let_go_idle() {
             Some([budget, used, ..]) if used < window_card_line(budget, window_card_percent()) => idle_ms.max(60_000),
             _ => idle_ms,
         };
+        // Idle copies that a slot or a list still holds (for the memory
+        // line): a count, their bytes in the PC's memory, in the card's.
+        let mut held = [0u64; 3];
         let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 let ms = if s.mapped { mapped_idle_ms } else { idle_ms };
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
+                if Arc::strong_count(s) != 1 || !crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) {
+                    return false;
+                }
+                if crate::host::references(&s.buffer) == 1 {
+                    return true;
+                }
+                held[0] += 1;
+                held[if s.mapped { 2 } else { 1 }] += s.len;
+                false
             })
             .map(|(&key, s)| {
                 (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
             })
             .collect();
         eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
+        for (count, value) in IDLE_HELD[..3].iter().zip(held) {
+            count.store(value, Ordering::Relaxed);
+        }
         let victims = if keep == u64::MAX {
             (0..eligible.len()).collect()
         } else {
@@ -6327,20 +6352,28 @@ fn evict_buffers_over(budget: u64) {
         let map = buffers_read();
         let mut total = 0u64;
         let mut cands = Vec::new();
+        // Copies unused for 10 s that a slot or a list still holds (for the
+        // memory line): a count and their bytes.
+        let mut held = [0u64; 2];
         for (&key, entry) in map.iter() {
             let Some(shadow) = entry.shadow.as_ref() else { continue };
             if shadow.place.is_some() {
                 continue;
             }
             total = total.saturating_add(shadow.len);
-            if Arc::strong_count(shadow) == 1
-                && crate::host::references(&shadow.buffer) <= 1
-                && !shadow.writes_pending()
-                && !shadow.has_card_state()
-            {
+            if Arc::strong_count(shadow) != 1 {
+                continue;
+            }
+            let only = crate::host::references(&shadow.buffer) <= 1;
+            if only && !shadow.writes_pending() && !shadow.has_card_state() {
                 cands.push((key, shadow.last_used.load(Ordering::Relaxed), shadow.len));
+            } else if !only && crate::host::long_ago(shadow.used.load(Ordering::Relaxed), 10_000, 4) {
+                held[0] += 1;
+                held[1] += shadow.len;
             }
         }
+        IDLE_HELD[3].store(held[0], Ordering::Relaxed);
+        IDLE_HELD[4].store(held[1], Ordering::Relaxed);
         (total, cands)
     };
     if total <= budget || candidates.is_empty() {
