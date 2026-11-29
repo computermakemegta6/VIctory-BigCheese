@@ -27,7 +27,7 @@ use super::scene::{Frame, Scene, Sizes};
 use crate::fenced::{Now, Tag};
 use crate::host::HostList;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use victory_shader::emit::{MEMORY_PAGES, SCENE_BOTTOMS, SCENES_MAX};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -68,6 +68,7 @@ pub(crate) fn configure(device: &ID3D12Device) {
             .is_ok()
     } && o5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
     let on = builder && tier;
+    BUILDER.store(builder, Relaxed);
     ON.store(on, Relaxed);
     victory_shader::emit::set_guided_walks(on);
     tracing::info!(on, builder, tier, "ray-tracing walks guided by host top levels (DXR 1.1 port)");
@@ -76,6 +77,62 @@ pub(crate) fn configure(device: &ID3D12Device) {
 /// See [`configure`].
 pub(crate) fn on() -> bool {
     ON.load(Relaxed)
+}
+
+static BUILDER: AtomicBool = AtomicBool::new(false);
+/// When a dispatch last walked at least one guided top level
+/// (`crate::host::now_ms`, 0 never).
+static GUIDED_MS: AtomicU64 = AtomicU64::new(0);
+/// How long after the last guided dispatch [`status`] still says guiding.
+const GUIDING_MS: u64 = 2000;
+
+/// Ray tracing in this run, as the window title and the F3 panel show it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Status {
+    /// No structure builder: the title's ray tracing is off.
+    RtOff,
+    /// The builder is on, but the card has no ray tracing tier 1.1.
+    NoDxr11,
+    /// Guided walks are on; nothing traced in the last two seconds.
+    Idle,
+    /// A trace program was guided by a host top level in the last two seconds.
+    Guiding,
+}
+
+impl Status {
+    /// For the window title (after a ` | `).
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Status::RtOff => "RT off",
+            Status::NoDxr11 => "RT on, DXR off (no DXR 1.1)",
+            Status::Idle => "DXR on (nothing traced now)",
+            Status::Guiding => "DXR on",
+        }
+    }
+
+    /// For the F3 panel's header (capitals, short).
+    pub(crate) fn panel(self) -> &'static str {
+        match self {
+            Status::RtOff => "RT OFF",
+            Status::NoDxr11 => "DXR N/A",
+            Status::Idle => "DXR IDLE",
+            Status::Guiding => "DXR ON",
+        }
+    }
+}
+
+/// See [`Status`].
+pub(crate) fn status() -> Status {
+    status_at(BUILDER.load(Relaxed), on(), GUIDED_MS.load(Relaxed), crate::host::now_ms())
+}
+
+fn status_at(builder: bool, on: bool, guided_ms: u64, now_ms: u64) -> Status {
+    match (builder, on) {
+        (false, _) => Status::RtOff,
+        (true, false) => Status::NoDxr11,
+        _ if guided_ms != 0 && now_ms.saturating_sub(guided_ms) <= GUIDING_MS => Status::Guiding,
+        _ => Status::Idle,
+    }
 }
 
 struct Top {
@@ -326,6 +383,9 @@ pub(crate) fn before_trace(
         }
     }
     tops.retain(|a| live.tops.get(a).is_some_and(|t| t.slots.contains_key(&heap_key)));
+    if !tops.is_empty() {
+        GUIDED_MS.store(crate::host::now_ms().max(1), Relaxed);
+    }
 
     // The table, made once a list for this set of top levels.
     let set = tops.iter().fold(heap_key as u64, |h, &a| h.rotate_left(7) ^ a);
@@ -467,5 +527,15 @@ mod tests {
         assert_eq!(&words[at..at + 4], &[0x1000, 0x12, 0xc40, 0]);
         assert_eq!(&words[at + 4..at + 8], &[0x5000, 0x12, 0x100, 0]);
         assert_eq!(words.len(), at + 8);
+    }
+
+    #[test]
+    fn the_status_says_guiding_only_for_two_seconds_after_a_guided_dispatch() {
+        assert_eq!(status_at(false, false, 0, 10_000), Status::RtOff);
+        assert_eq!(status_at(true, false, 0, 10_000), Status::NoDxr11);
+        assert_eq!(status_at(true, true, 0, 10_000), Status::Idle);
+        assert_eq!(status_at(true, true, 9_000, 10_000), Status::Guiding);
+        assert_eq!(status_at(true, true, 8_000, 10_000), Status::Guiding);
+        assert_eq!(status_at(true, true, 7_999, 10_000), Status::Idle);
     }
 }

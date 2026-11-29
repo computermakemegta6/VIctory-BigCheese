@@ -481,6 +481,8 @@ struct Snapshot {
     fg_mode: u8,
     fg_enabled: bool,
     fg_out_fps: Option<f64>,
+    /// Ray tracing's state (`crate::dxr::live::Status::panel`).
+    dxr: &'static str,
     frame_ms: f64,
     gpu_ms: f64,
     gpu_pct: u32,
@@ -580,6 +582,10 @@ fn paint_hud(s: &Snapshot) -> Canvas {
         (format!("{:.1} FPS", s.fps), MUTED)
     };
     c.text_sep(BASE_W.saturating_sub(14 + badge.len() as u32 * 12), 24, 2, badge_col, &badge);
+    // Ray tracing's state, above the badge: green while trace programs are
+    // guided by the card's own ray tracing (DXR 1.1).
+    let dxr_col = if s.dxr == "DXR ON" { GREEN } else { MUTED };
+    c.text(BASE_W.saturating_sub(14 + s.dxr.len() as u32 * 12), 6, 2, dxr_col, s.dxr);
 
     // 2. Resolution | draws | GPU ms.
     let row2 = format!("{}X{} | {} DRAWS | GPU {:.1}MS", s.width, s.height, s.draws, s.gpu_ms);
@@ -865,6 +871,7 @@ impl Panel {
             fg_mode,
             fg_enabled: crate::framegen::enabled(),
             fg_out_fps,
+            dxr: crate::dxr::live::status().panel(),
             frame_ms: ms,
             gpu_ms,
             gpu_pct,
@@ -1052,6 +1059,7 @@ mod tests {
             fg_mode: 4,
             fg_enabled: true,
             fg_out_fps: Some(64.0),
+            dxr: "DXR ON",
             frame_ms: 31.2,
             gpu_ms: 28.7,
             gpu_pct: 92,

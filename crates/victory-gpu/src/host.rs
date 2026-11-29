@@ -10431,7 +10431,8 @@ impl Meter {
             (true, false) => " | FG on (F7 = off)",
             (true, true) => " | FG off (F7 = on)",
         };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame{fg}{kbm}");
+        let dxr = crate::dxr::live::status().title();
+        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame | {dxr}{fg}{kbm}");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
