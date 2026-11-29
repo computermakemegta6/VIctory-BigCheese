@@ -607,6 +607,15 @@ pub(crate) fn spare_bytes() -> u64 {
     [Heap::Upload, Heap::Shared].into_iter().map(|heap| ring(heap).figures(now)[4]).sum()
 }
 
+/// Bytes of the rings' pages, and of those free (for the memory line).
+pub(crate) fn page_bytes() -> [u64; 2] {
+    let now = Now::read();
+    [Heap::Upload, Heap::Shared].into_iter().fold([0, 0], |[all, free], heap| {
+        let f = ring(heap).figures(now);
+        [all + f[1], free + f[4]]
+    })
+}
+
 /// For the memory line.
 pub(crate) fn text() -> String {
     let now = Now::read();

@@ -155,11 +155,13 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 }
 
 /// How long host copies of textures the title fills must have been idle to
-/// be let go, in milliseconds, and how many bytes of them go at most (the
-/// longest idle first): none but those of ten minutes while what is in use
-/// of the card (`used`: without what our own blocks have free, with what is
-/// kept free for others) is under 88 % of its budget, else enough to come
-/// down to 85 %. `VICTORY_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule,
+/// be let go, in milliseconds, and how many bytes of them go at most in one
+/// look of the sweep (the longest idle first): none but those of ten minutes
+/// while what is in use of the card (`used`: without what our own blocks
+/// have free, with what is kept free for others) is under 85 % of its
+/// budget; over it those idle for 5 s, enough to come down to 80 % but at
+/// most [`KEEP_STEP`] a look; over 93 % those idle for 3 s, down to 84 %, at
+/// most twice that. `VICTORY_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule,
 /// all that are idle; `=1`: that rule with its two longer times.
 ///
 /// (By those times everything idle for 2.5 s went from 75 % of the budget
@@ -170,17 +172,26 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 3_000;
     if budget == 0 {
-        return (IDLE_MS, u64::MAX);
+        return (IDLE_MS, KEEP_STEP);
     }
     let share = |percent: u64| budget / 100 * percent;
     if used < share(85) {
         (KEPT_MS, u64::MAX)
     } else if used < share(93) {
-        (IDLE_MS, used - share(80))
+        (IDLE_MS, (used - share(80)).min(KEEP_STEP))
     } else {
-        (SHORT_MS, used - share(84))
+        (SHORT_MS, (used - share(84)).min(2 * KEEP_STEP))
     }
 }
+
+/// The most bytes of host copies of textures one look of the sweep lets go
+/// ([`vram_keep`], `crate::resource::let_go_idle`); the rest go at the next
+/// looks, a second apart. Without it a look let all of them go at once: 1 to
+/// 3 GB of textures when the card passed 85 % on a 16 GB card, 1.3 to 2.5 s
+/// with the table of textures held, so the title's threads that make or
+/// release a texture waited as long (texture tests 1 and 2, 29 Nov 2026: a
+/// freeze about once a minute, more often in new places).
+pub(crate) const KEEP_STEP: u64 = 256 << 20;
 
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
@@ -10271,6 +10282,49 @@ impl Meter {
                         crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
                     );
                 }
+                // Where the memory is, the card's and the PC's: release builds
+                // had no line of it, and a run on a 16 GB PC with a 16 GB card
+                // was to be brought to 8 GB of the card and 13 GB of the PC
+                // (29 Nov 2026).
+                {
+                    let mb = |bytes: u64| bytes >> 20;
+                    let [budget, used, _, shared] = crate::host::host().and_then(|h| h.video_memory()).unwrap_or_default();
+                    let all_textures = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
+                    let filled = crate::resource::KINDS[1].load(Ordering::Relaxed);
+                    let [blocks, staging_blocks] = crate::pool::memory();
+                    let [copies, copied, mapped, card_sides, window_sides] = crate::shadow::memory_now();
+                    let [rings, rings_free] = crate::fenced::page_bytes();
+                    let (ram_used, ram_total, commit_used, commit_total) = panel::system_memory();
+                    tracing::info!(
+                        "memory now: the card {} MB in use of a budget of {} MB: textures the title fills {} MB (blocks of \
+                         textures {} MB, {} MB of them free), other textures {} MB, copies' card sides {} MB, windows' card \
+                         sides {} MB, windows in card memory the CPU maps {} MB; the PC's memory the card uses {} MB: {} \
+                         copies of title memory {} MB (not those the CPU maps on the card), texture staging {} MB, blocks \
+                         of staging {} MB, rings {} MB ({} MB free); the PC: {} of {} MB in use, {} of {} MB committed, \
+                         {} MB of it ours",
+                        mb(used),
+                        mb(budget),
+                        mb(filled),
+                        blocks,
+                        mb(crate::pool::texture_room()),
+                        mb(all_textures.saturating_sub(filled)),
+                        mb(card_sides),
+                        mb(window_sides),
+                        mb(mapped),
+                        mb(shared),
+                        copies,
+                        mb(copied.saturating_sub(mapped)),
+                        mb(crate::texture::live_staging_bytes()),
+                        staging_blocks,
+                        mb(rings),
+                        mb(rings_free),
+                        mb(ram_used),
+                        mb(ram_total),
+                        mb(commit_used),
+                        mb(commit_total),
+                        mb(panel::process_private_bytes()),
+                    );
+                }
                 {
                     let mode = crate::watch::page_writes();
                     let [writes, bytes, guarded, plain] = [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
@@ -12352,12 +12406,19 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 84 * gib).0, 600_000);
-        // Past it: the longest idle ones, enough to come down.
-        assert_eq!(vram_keep(100 * gib, 88 * gib), (5_000, 8 * gib));
-        assert_eq!(vram_keep(100 * gib, 95 * gib), (3_000, 11 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (3_000, 36 * gib));
-        assert_eq!(vram_keep(0, 7).0, 5_000);
+        assert_eq!(vram_keep(100 * gib, 84 * gib), (600_000, u64::MAX));
+        // Past it: the longest idle ones, enough to come down, a step a look.
+        let step = super::KEEP_STEP;
+        assert_eq!(vram_keep(100 * gib, 88 * gib), (5_000, step));
+        assert_eq!(vram_keep(100 * gib, 95 * gib), (3_000, 2 * step));
+        assert_eq!(vram_keep(100 * gib, 120 * gib), (3_000, 2 * step));
+        // Less over the line than a step: what is over it.
+        assert_eq!(vram_keep(10_000 << 20, (8_000 << 20) + (100 << 20)), (600_000, u64::MAX));
+        assert_eq!(vram_keep(10_000 << 20, 8_600 << 20), (5_000, step));
+        assert_eq!(vram_keep(100 << 30, (85 << 30) + (100 << 20)).1, step);
+        assert_eq!(vram_keep(4 << 30, ((4 << 30) / 100 * 80) + (100 << 20)).1, u64::MAX);
+        assert_eq!(vram_keep(1 << 30, (1 << 30) / 100 * 90), (5_000, (1 << 30) / 100 * 10));
+        assert_eq!(vram_keep(0, 7), (5_000, step));
     }
 
     #[test]

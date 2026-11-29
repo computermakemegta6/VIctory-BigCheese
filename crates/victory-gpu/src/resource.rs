@@ -2268,10 +2268,18 @@ pub(crate) fn let_go_idle() {
         PART
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+    // A look lets go of [`crate::host::KEEP_STEP`] at most (those of ten
+    // minutes too: a minute's worth of them comes due at once), and holds
+    // the table for [`LOOK`] at most; the rest goes at the next looks.
+    let most = if most == u64::MAX { crate::host::KEEP_STEP } else { most };
     let mut looked = 0;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
+        if bytes >= most || began.elapsed() > LOOK {
+            // (A part cut short goes on from here at the next look.)
+            if part == PART {
+                FROM.store(at, Relaxed);
+            }
             break;
         }
         looked += 1;
@@ -2525,7 +2533,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     // Held again while textures go (as `let_go_idle` holds it): a texture
     // the title released since the look above has left it.
     let table = textures();
+    let began = std::time::Instant::now();
     for at in oldest_covering(copies, need) {
+        // (The rest at the next look, [`LOOK`].)
+        if began.elapsed() > LOOK {
+            break;
+        }
         if !table.contains(&at) {
             continue;
         }
@@ -2585,6 +2598,13 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
 /// longest one's.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// How long a look of [`let_go_idle`] and one of [`slot_evict`] let host
+/// copies go at most; what is left goes at the next looks, a second apart.
+/// Letting go of a texture cost some 0.45 ms a MB under the table's lock (a
+/// look that let 3 GB go took 1.3 s, texture test 1 of 29 Nov 2026).
+#[cfg(windows)]
+const LOOK: std::time::Duration = std::time::Duration::from_millis(32);
 
 /// For the memory line: the host copies the sweep never lets go
 /// ([`let_go_idle`] takes only copies of textures the title fills that the

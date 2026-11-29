@@ -1538,9 +1538,15 @@ impl Staging {
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
+    let gone = {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_mut().and_then(|map| map.remove(&(resource as usize)))
+    };
+    // Dropped with the next retirements, on the thread that drops them
+    // (`crate::host::retire`): a staging buffer of its own freed here was
+    // freed under the locks of the sweep that let its texture go.
+    if let Some(staging) = gone {
+        crate::host::retire(staging);
     }
 }
 

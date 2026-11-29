@@ -275,7 +275,7 @@ impl Canvas {
 }
 
 /// Private committed bytes of the current process.
-fn process_private_bytes() -> u64 {
+pub(super) fn process_private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -333,7 +333,7 @@ fn gpu_info(host: &Host) -> (String, Option<u64>) {
 }
 
 /// System RAM: `(used_phys, total_phys, used_commit, total_commit)` in bytes.
-fn system_memory() -> (u64, u64, u64, u64) {
+pub(super) fn system_memory() -> (u64, u64, u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain sized query.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
