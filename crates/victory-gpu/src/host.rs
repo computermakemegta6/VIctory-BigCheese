@@ -2763,8 +2763,6 @@ struct CardPlan {
     /// With [`relay`]: the number of the send to copies in the card's memory
     /// that the submission ran behind ([`QUEUE_ORDER`]).
     sent_as: u64,
-    /// With [`upcheck`]: the look at what it sent up.
-    looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
     /// With [`upq`]: the copy list and buffer what went up came through.
@@ -4327,7 +4325,6 @@ pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
-pub(crate) mod upcheck;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
@@ -4982,7 +4979,6 @@ impl Host {
             fetchguard::writing(&self.queue, copies.collect())
         });
         let mut used: Vec<(bool, Prelude)> = Vec::new();
-        let mut looks = None;
         let mut up = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
@@ -5001,9 +4997,6 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    if upcheck::on() {
-                        looks = upcheck::record(self, list, &dirty);
-                    }
                     // Every copy first, then one barrier call, then every
                     // pass: a wait between each copy and its pass had the
                     // card do them one after the other.
@@ -5013,17 +5006,17 @@ impl Host {
                         // With `upq`: the submission's own memory (the PC's)
                         // comes whole into a buffer of ours in the card's on
                         // the copy queue; the sends come from there.
-                        if looks.is_none() && upq::on() {
+                        if upq::on() {
                             let (memory, used) = own.source();
                             up = upq::send(self, &self.queue, &[(memory, 0, memory, used)], |_, _, _| {});
                         }
                         let from = up.as_ref().and_then(upq::Slot::bounce);
-                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)), from);
+                        own.record(self, list, &dirty, from);
                     }
                     // With `upq`: the PC's bytes come into a buffer of ours
                     // on the copy queue, and this list copies them from
                     // there (the card's memory), after a wait for that.
-                    if own.is_none() && looks.is_none() && upq::on() {
+                    if own.is_none() && upq::on() {
                         let sides: Vec<_> = dirty.iter().map(|(shadow, _)| shadow.card_sides()).collect();
                         let mut ranges: Vec<upq::Range<'_>> = Vec::new();
                         for ((shadow, rs), side) in dirty.iter().zip(&sides) {
@@ -5124,7 +5117,6 @@ impl Host {
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
             sent_as,
-            looks,
             sends: own.map(send::Own::memory),
             up,
             writes,
@@ -5245,9 +5237,6 @@ impl Host {
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan) {
-        if let Some(looks) = plan.looks {
-            looks.read();
-        }
         if let Some(memory) = plan.sends {
             send::give_back(memory);
         }
@@ -5361,9 +5350,6 @@ impl Host {
                 let fetched = flagged_pieces(&flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
-                    if upcheck::on() {
-                        upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
-                    }
                     for p in 0..r.span.pieces {
                         if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
                             continue;
@@ -5382,9 +5368,6 @@ impl Host {
                                 if land::skip_on() {
                                     continue;
                                 }
-                            }
-                            if upcheck::on() {
-                                upcheck::fetched(r.shadow.id(), lo);
                             }
                             seen.insert((copy, lo, hi));
                             pieces.push((r.shadow.clone(), lo, hi, total));
@@ -6351,18 +6334,12 @@ impl Host {
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
-            if upcheck::on() {
-                upcheck::at_rest(self);
-            }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
-            if upcheck::on() {
-                upcheck::at_rest(self);
-            }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -6421,12 +6398,6 @@ impl Host {
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
             // title memory, which other copies of it must see.
-            if upcheck::on() {
-                upcheck::order(runs);
-                if behind {
-                    upcheck::reads(runs);
-                }
-            }
             let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
