@@ -189,6 +189,13 @@ rem 70%) so new ones have room. To turn it off, set before this file:
 rem VICTORY_ALLOCATOR_TRIM=0, VICTORY_BUDGET_PACK=0, VICTORY_SLOT_EVICT=0,
 rem VICTORY_THIN_BACKS_MAX=1000000 and VICTORY_IDLE_LISTS=512 (0 is not off for
 rem the two list caps: 0 thin lists is raised to 4, 0 idle lists keeps none).
+rem Keep more memory available for ray tracing on the 16 GB profile.
+rem Host command allocators retain their largest recording until replaced.
+if "%VICTORY_BVH_BUILDER%"=="1" (
+  if not defined VICTORY_ALLOCATOR_TRIM_S set "VICTORY_ALLOCATOR_TRIM_S=10"
+  if not defined VICTORY_IDLE_LISTS set "VICTORY_IDLE_LISTS=128"
+  if not defined VICTORY_FIDELITYFX_FRAMEGEN set "VICTORY_FIDELITYFX_FRAMEGEN=0"
+)
 if not defined VICTORY_ALLOCATOR_TRIM set "VICTORY_ALLOCATOR_TRIM=1"
 if not defined VICTORY_THIN_BACKS_MAX set "VICTORY_THIN_BACKS_MAX=512"
 if not defined VICTORY_IDLE_LISTS set "VICTORY_IDLE_LISTS=256"
@@ -270,7 +277,8 @@ rem file off or small the game can end with "memory allocation of ... bytes
 rem failed" even with 48 GB of RAM: say so before it starts.
 powershell -NoProfile -Command "try { $c = Get-CimInstance Win32_ComputerSystem; if (-not $c.AutomaticManagedPagefile) { $s = @(Get-CimInstance Win32_PageFileSetting); $auto = @($s | Where-Object { $_.MaximumSize -eq 0 }).Count; $max = ($s | Measure-Object MaximumSize -Sum).Sum; if ($s.Count -eq 0 -or ($auto -eq 0 -and $max -lt 16384)) { ''; ('Warning: the page file is ' + $(if ($s.Count -eq 0) { 'off' } else { 'at most ' + $max + ' MB' }) + '. The game can then run out of memory and close'); 'with: memory allocation of ... bytes failed. Set it to System managed size:'; 'Start, type: View advanced system settings, Performance Settings, Advanced,'; 'Virtual memory Change, tick Automatically manage, OK, then restart the PC.'; '' } } } catch {}"
 echo Starting the game (%VICTORY_CONSOLE%). Keep this window open; closing it quits the game.
-echo F3: FPS and VRAM. F7: frame generation off and on. Alt+Enter: borderless full screen.
+echo F3: FPS and VRAM. Alt+Enter: borderless full screen.
+if not "%VICTORY_FIDELITYFX_FRAMEGEN%"=="0" echo F7: frame generation off and on.
 "%runner%" run "%VICTORY_GAME_DIR%\%exe_name%" --console %VICTORY_CONSOLE% --window %VICTORY_WINDOW% --execute
 set "code=%errorlevel%"
 if not "%code%"=="0" (

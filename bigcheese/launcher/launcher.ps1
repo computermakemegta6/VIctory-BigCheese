@@ -22,6 +22,7 @@ function Find-Launcher([string[]]$names) {
 }
 $normalCmd = Find-Launcher @('Play.cmd', 'Play-BigCheese-AMD.cmd')
 $smallCmd = Find-Launcher @('Play-16GB-RAM.cmd', 'Play-BigCheese-AMD-16GB-RAM.cmd')
+$smallRtCmd = Find-Launcher @('Play-16GB-RAM-RayTracing.cmd')
 
 # ------------------------------------------------------------ settings
 $ramGb = 16
@@ -400,10 +401,11 @@ function Update-RayTracing {
         $rt.Tag.ForeColor = [System.Drawing.Color]::FromArgb(255, 170, 150)
     } else {
         $rt.Enabled = $true
-        $rt.Tag.Text = $rtNote
+        $rt.Tag.Text = if ($ram16.Checked -and $rt.Checked) { '16 GB RT mode runs with frame generation off.' } else { $rtNote }
         $rt.Tag.ForeColor = [System.Drawing.Color]::Gainsboro
     }
 }
+$rt.Add_CheckedChanged({ Update-RayTracing })
 $ram16.Add_CheckedChanged({ Update-RayTracing })
 $seriesX.Add_CheckedChanged({ Update-RayTracing })
 Update-RayTracing
@@ -428,7 +430,13 @@ $saves.Add_Click({
 
 $play.Add_Click({
     $dir = $folderBox.Text.Trim().Trim('"').TrimEnd('\')
-    $cmd = $(if ($ram16.Checked) { $smallCmd } else { $normalCmd })
+    $cmd = if ($ram16.Checked -and $rt.Checked -and $smallRtCmd) {
+        $smallRtCmd
+    } elseif ($ram16.Checked) {
+        $smallCmd
+    } else {
+        $normalCmd
+    }
     if (-not $cmd) {
         [void][System.Windows.Forms.MessageBox]::Show($form, "The .cmd launchers are missing from the Other-Launchers folder. Extract the whole zip again.", 'VIctory-BigCheese')
         return
