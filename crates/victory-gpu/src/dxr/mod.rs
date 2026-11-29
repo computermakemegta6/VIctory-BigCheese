@@ -16,6 +16,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod flatten;
+pub(crate) mod live;
 pub(crate) mod scene;
 
 use windows::Win32::Graphics::Direct3D::Fxc::{

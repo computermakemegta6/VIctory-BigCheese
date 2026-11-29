@@ -154,6 +154,10 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// While a dispatch is bound (`State::bind`): the GPU address of its
+    /// guided walks' table (`victory_shader::emit::SLOT_SCENES`), 0 for
+    /// none.
+    static SCENES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -1726,6 +1730,52 @@ impl State {
         crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
     }
 
+    /// For a guided trace program (`victory_shader::emit::SLOT_SCENES`):
+    /// the host top levels of the title's it walks recorded on `list`, and
+    /// their table for the dispatch (`SCENES`). The top levels are the views
+    /// of ray-tracing structures whose addresses it asks for.
+    fn scenes(&mut self, list: &HostList, p: &HostPipeline) {
+        use victory_shader::emit::{SLOT_SCENES, USER_VIEW_ADDRESS};
+        let Some(stage) = p
+            .stages
+            .iter()
+            .find(|s| s.translated().host.root_srvs.contains(&SLOT_SCENES))
+        else {
+            return;
+        };
+        let t = stage.translated();
+        let tops: Vec<u64> = t
+            .host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Other(USER_VIEW_ADDRESS))
+            .filter_map(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(u.dword) * 4)
+                    .and_then(|view| crate::descriptor::host::structure_address(&view)),
+                _ => None,
+            })
+            .collect();
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => crate::descriptor::heap(h as This).host(),
+        };
+        let memory = heap.and(self.memory_ready(list, t, true, crate::memory::Use::Reads));
+        let (Some(heap), Some(memory)) = (heap, memory) else {
+            SCENES.set(crate::dxr::live::empty_table(list));
+            return;
+        };
+        let bound = crate::dxr::live::before_trace(list, heap, &memory, &tops);
+        SCENES.set(if bound.table == 0 { crate::dxr::live::empty_table(list) } else { bound.table });
+        if bound.recorded {
+            // Its passes set the list's heaps, root signature and pipeline.
+            self.host_heaps_set = false;
+            self.host_heaps[0] = 0;
+            self.host_roots = [0; 2];
+            self.host_pipeline = 0;
+            self.root_args.clear();
+        }
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -1853,6 +1903,13 @@ impl State {
         {
             once!("a dispatch without a view heap that needs one gets the title's");
             self.heaps[0] = heap;
+        }
+        // Guided ray-tracing walks: the host top levels of the title's that
+        // the trace program walks, recorded on the list before anything of
+        // this dispatch is set (their passes set their own state).
+        SCENES.set(0);
+        if compute && crate::dxr::live::on() {
+            self.scenes(list, p);
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
@@ -2005,6 +2062,17 @@ impl State {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
                             self.set_root_arg(list, compute, param, RootKind::Srv, m.directory);
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_SCENES {
+                        // Ours: the guided walks' table (`State::scenes`).
+                        match SCENES.get() {
+                            0 => {
+                                once!("a guided trace program without its scenes table: the dispatch is dropped");
+                                return false;
+                            }
+                            table => self.set_root_arg(list, compute, param, RootKind::Srv, table),
                         }
                         continue;
                     }

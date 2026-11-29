@@ -190,6 +190,31 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// After a frame's passes, on one thread: whether the host top level
+/// holds every triangle the title's walk could take in this frame (no
+/// bottom level reported missing, and nothing left out by any flattening
+/// of the frame), stored as `slot`, with `complete` when it does: the
+/// slot dword of the top level's `victory_shader::emit::SLOT_SCENES`
+/// entry.
+const STATUS: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), UAV(u0), UAV(u1), UAV(u2)"
+cbuffer Args : register(b0) { uint entries; uint slot; uint complete; };
+RWByteAddressBuffer results : register(u0);
+RWByteAddressBuffer wanted : register(u1);
+RWByteAddressBuffer status : register(u2);
+
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    bool whole = wanted.Load(0) == 0;
+    for (uint n = 0; n < entries; n++) {
+        // Left out: outside, other, unread, stopped.
+        whole = whole && all(results.Load4(n * RESULT + 4) == 0);
+    }
+    status.Store(0, whole ? slot | complete : slot);
+}
+"#;
+
 /// A bottom level by the title's base address and the root its instances
 /// name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -212,6 +237,9 @@ struct Bottom {
     /// A build of it is recorded.
     built: bool,
     tries: u32,
+    /// A build of it came back with nothing left out (or it is rebuilt in
+    /// every frame and checked there): the table may name it.
+    verified: bool,
 }
 
 /// How big the scene's lists are.
@@ -239,6 +267,9 @@ impl Default for Sizes {
 pub(crate) struct Frame {
     /// The title's top level (its header is read on the card).
     pub top: u64,
+    /// The view heap slot of the host top level's view, for its status
+    /// ([`Scene::status`]).
+    pub slot: u32,
     pub memory: Memory,
     /// The fence value the card has finished.
     pub done: u64,
@@ -281,6 +312,13 @@ pub(crate) struct Scene {
     flatten: Flatten,
     instances: Pass,
     fill: Pass,
+    status_pass: Pass,
+    /// The slot dword of the top level's `SLOT_SCENES` entry, written on
+    /// the card each frame (see [`STATUS`]).
+    status: ID3D12Resource,
+    /// The last table named bottom levels built in its frame that were
+    /// not verified yet: the next frame's table is made again.
+    table_unverified: bool,
     sizes: Sizes,
     bottoms: HashMap<Key, Bottom>,
     /// Free ranges of the pointer pool.
@@ -309,7 +347,7 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
-fn buffer(
+pub(super) fn buffer(
     device: &ID3D12Device5,
     heap: D3D12_HEAP_TYPE,
     size: u64,
@@ -363,7 +401,7 @@ fn card(device: &ID3D12Device5, size: u64) -> Result<ID3D12Resource, String> {
     )
 }
 
-fn transition(
+pub(super) fn transition(
     r: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
@@ -477,6 +515,12 @@ impl Scene {
         let flatten = Flatten::new(device)?;
         let instances = Pass::new(device, &instances, "dxr_instances")?;
         let fill = Pass::new(device, FILL, "dxr_fill")?;
+        let status_pass = Pass::new(
+            device,
+            &format!("#define RESULT {RESULT_BYTES}
+{STATUS}"),
+            "dxr_status",
+        )?;
         let d = &device5;
         let descs = card(d, u64::from(sizes.instances * INSTANCE_BYTES))?;
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
@@ -498,6 +542,9 @@ impl Scene {
             flatten,
             instances,
             fill,
+            status_pass,
+            status: card(d, 16)?,
+            table_unverified: false,
             pool: card(d, u64::from(sizes.pool) * 4)?,
             listed: card(d, u64::from(sizes.instances) * 4)?,
             descs,
@@ -548,6 +595,24 @@ impl Scene {
     pub(crate) fn listed(&self) -> u64 {
         // SAFETY: a getter.
         unsafe { self.listed.GetGPUVirtualAddress() }
+    }
+
+    /// The slot dword of the top level's `SLOT_SCENES` entry for the last
+    /// frame recorded (`Frame::slot`, with `SCENE_COMPLETE` when that
+    /// frame's host top level is whole): a buffer of 16 bytes on the card,
+    /// in unordered-access state between frames.
+    pub(crate) fn status(&self) -> &ID3D12Resource {
+        &self.status
+    }
+
+    /// Every bottom level known (title address and size in bytes), in no
+    /// order: what a guided walk may take for one.
+    pub(crate) fn ranges(&self) -> Vec<(u64, u64)> {
+        self.bottoms
+            .iter()
+            .map(|(k, b)| (k.base, u64::from(b.head[1]) << 6))
+            .filter(|r| r.1 > 0)
+            .collect()
     }
 
     /// The first pointer slot of a bottom level, once it is built.
@@ -631,11 +696,16 @@ impl Scene {
             // The builds' results, after the top level's.
             for (n, key) in s.builds.iter().enumerate() {
                 let at = wanted_words + (RESULT_BYTES / 4) as usize * (n + 1);
-                let [made, _outside, _other, unread, stopped] =
+                let [made, outside, other, unread, stopped] =
                     std::array::from_fn::<u32, 5, _>(|k| words[at + k]);
                 let Some(b) = self.bottoms.get_mut(key) else {
                     continue;
                 };
+                let clean = outside == 0 && other == 0 && unread == 0 && stopped == 0;
+                if clean && !b.verified {
+                    self.table_dirty = true;
+                }
+                b.verified = clean;
                 if made == b.capacity && stopped > 0 && b.capacity < MAX_TRIANGLES {
                     // Its room was full: twice the room, built again.
                     let capacity = (b.capacity * 2).min(MAX_TRIANGLES);
@@ -694,6 +764,7 @@ impl Scene {
                         scratch: 0,
                         built: false,
                         tries: 0,
+                        verified: false,
                     },
                 );
             }
@@ -716,12 +787,16 @@ impl Scene {
         self.stats.bottoms = self.bottoms.len();
     }
 
-    /// The table of built bottom levels, as the instance pass reads it.
-    fn table_words(&self) -> (Vec<u32>, u32) {
+    /// The table of built bottom levels, as the instance pass reads it:
+    /// those whose build came back whole, and those built in this frame
+    /// (`due`, checked by the status pass). One built in a frame whose
+    /// results have not come back stays out until they have: the list that
+    /// built it may run after the next one.
+    fn table_words(&self, due: &[Key]) -> (Vec<u32>, u32) {
         let built: Vec<(&Key, &Bottom)> = self
             .bottoms
             .iter()
-            .filter(|(_, b)| b.built && b.resource.is_some())
+            .filter(|(k, b)| b.built && b.resource.is_some() && (b.verified || due.contains(k)))
             .collect();
         let slots = (built.len() as u32 * 2).next_power_of_two().max(1);
         let mut words = vec![0u32; (slots * TABLE_BYTES / 4) as usize];
@@ -948,12 +1023,14 @@ impl Scene {
             self.stats.built = due.len();
             self.stats.builds += due.len() as u64;
 
-            if self.table_dirty || self.table.is_none() {
-                let (words, slots) = self.table_words();
+            let unverified = due.iter().any(|k| !self.bottoms[k].verified);
+            if self.table_dirty || self.table.is_none() || unverified || self.table_unverified {
+                let (words, slots) = self.table_words(&due);
                 let t = self.upload(&words, now)?;
                 self.table = Some(t);
                 self.slots = slots;
                 self.table_dirty = false;
+                self.table_unverified = unverified;
             }
             let table = self.table.as_ref().unwrap().GetGPUVirtualAddress();
 
@@ -994,6 +1071,15 @@ impl Scene {
             list.SetComputeRootUnorderedAccessView(6, self.wanted.GetGPUVirtualAddress());
             list.SetComputeRootDescriptorTable(7, frame.memory.copies);
             list.Dispatch(self.sizes.instances.div_ceil(64), 1, 1);
+            // Whether this frame's host top level is whole.
+            list.ResourceBarrier(&[all_uav()]);
+            self.status_pass.set(list);
+            let args = [due.len() as u32 + 1, frame.slot, victory_shader::emit::SCENE_COMPLETE];
+            list.SetComputeRoot32BitConstants(0, 3, args.as_ptr().cast(), 0);
+            list.SetComputeRootUnorderedAccessView(1, results);
+            list.SetComputeRootUnorderedAccessView(2, self.wanted.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, self.status.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
 
             // What comes back: the reports and the walks' results.
             let readback = match self
@@ -1317,6 +1403,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                         &runner.list,
                         &Frame {
                             top: BASE,
+                            slot: 7,
                             memory: title.memory(),
                             done,
                             now: done + 1,
@@ -1326,14 +1413,35 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
             runner.run();
         };
+        // The status dword the frame left: slot 7, whole or not.
+        let d5: ID3D12Device5 = device.cast().unwrap();
+        let status_back = buffer(&d5, D3D12_HEAP_TYPE_READBACK, 16, false, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+        let status = |runner: &mut Runner, scene: &Scene| {
+            // SAFETY: resources that live until the run is done.
+            unsafe {
+                let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                runner.list.ResourceBarrier(&[transition(scene.status(), ua, source)]);
+                runner.list.CopyResource(&status_back, scene.status());
+                runner.list.ResourceBarrier(&[transition(scene.status(), source, ua)]);
+            }
+            runner.run();
+            read(&status_back)[0]
+        };
+        let whole = 7 | victory_shader::emit::SCENE_COMPLETE;
         // Frame 1: nothing built yet; both bottom levels reported (A's and
         // B's), C's not (its header cannot be read).
         frame(&mut runner, &mut scene);
         assert_eq!(scene.stats.built, 0);
+        // Two instances' bottom levels are missing from the host top level.
+        assert_eq!(status(&mut runner, &scene), 7);
         // Frame 2: both built.
         frame(&mut runner, &mut scene);
         assert_eq!(scene.stats.reports, 2);
         assert_eq!((scene.stats.bottoms, scene.stats.built), (2, 2));
+        // Built in this frame: whole (C's page has no copy, so the title's
+        // walk finds nothing there either).
+        assert_eq!(status(&mut runner, &scene), whole);
 
         let rays = [
             // A's near triangle at z 5.
@@ -1360,11 +1468,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         // same.
         frame(&mut runner, &mut scene);
         assert_eq!(scene.stats.built, 1);
+        // A not built again, but verified by frame 2's results.
+        assert_eq!(status(&mut runner, &scene), whole);
         check(&trace(&mut runner, &code, scene.top(), &rays));
 
         // The pointer pool gives the title's node pointer of a host hit.
         let first = scene.first_pointer(Key { base: fixed, root }).unwrap();
-        let d5: ID3D12Device5 = device.cast().unwrap();
         let back = buffer(
             &d5,
             D3D12_HEAP_TYPE_READBACK,

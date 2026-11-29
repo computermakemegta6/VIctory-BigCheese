@@ -77,8 +77,8 @@ done and measured.
    instance index and id, primitive index and the title's node pointer
    agree, the moving one alone is built again. Not yet: compaction of the
    static ones, refits instead of rebuilds, a cap on the memory they take.
-4. **The traversal in the trace programs** (shader side done, not hooked
-   in; `emit::set_guided_walks`, off): a *guided walk*. Replacing each
+4. **The traversal in the trace programs** (done, not yet run in the
+   game; on with the structure builder): a *guided walk*. Replacing each
    program's loop would mean mapping what every loop leaves in its
    registers. Instead, the title's walk stays as it is, and one `RayQuery`
    tells it where it can stop. At the first node test of a ray in a host
@@ -141,13 +141,58 @@ done and measured.
          again.
 
        With the start-over taken out, the second case fails.
-   - **Not yet: the host side.** The host still needs to:
-     - bind the table at trace dispatches, with every listed top level's
-       bottom levels (`Scene` knows them: base and header dword 1);
-     - put each `dxr::scene::Scene`'s top level in the view heap;
-     - run a `Scene` a frame for each top level;
-     - key the shader cache on `guided_walks()`;
-     - turn guidance on.
+   - **The host side** (done, not yet run in the game): `dxr::live`.
+     - **When it is on**: only with the title's structure builder
+       (`VICTORY_BVH_BUILDER=1`; without it there is nothing to walk) on a
+       device with ray tracing tier 1.1 (`live::configure`, at device
+       setup). The translator's switch is part of the shader caches' key
+       (`translation_fingerprint`).
+     - **Which top levels**: at a dispatch of a guided program, the views
+       whose title address the program asks for (`USER_VIEW_ADDRESS`)
+       that are views of a ray-tracing structure (D3D12 names only top
+       levels by views; `descriptor::host::structure_address`). All 14
+       saved trace programs translate guided and ask for one to three
+       such views (`examples/trace_programs.rs` prints them).
+     - **When a scene is recorded**: at the first guided dispatch of each
+       list, for each top level and view heap, on that list, before the
+       dispatch binds anything (`State::scenes` in `draw.rs`; the list's
+       heaps, root signature and pipeline are set again after it). Lists
+       may be submitted in another order than they were recorded in, so
+       each list that traces has a host top level of what was built before
+       it. For the same reason a static bottom level is put in the table
+       only once its build has come back clean (`verified`), or when it is
+       built in that same list.
+     - **Complete, per frame, on the card**: after the instance pass, a
+       one-thread pass (`STATUS` in `dxr/scene.rs`) writes the entry's slot
+       dword. It adds `SCENE_COMPLETE` only if no bottom level was missing
+       and no flattening of that frame left anything out. The table gets
+       that dword by a copy on the card, so a frame that brings in an
+       instance whose bottom level is not built yet is walked unguided.
+     - **The table**: the top levels (size from header dword 1 in title
+       memory, read on the CPU: a frame late at worst, and nodes past it
+       start over, which is safe), their views' heap slots, and every
+       bottom level the scenes know, sorted and joined. It is built once a
+       list for each set of top levels, in a buffer used again by fence.
+     - **Fences**: a scene's frames are numbered by the live side. Each
+       frame's fence value is taken when its list is submitted, and a frame
+       counts as done once it and all before it have finished. If a frame's
+       list is still unsubmitted after 10 s, every scene is made again.
+     - **Tests**:
+       - the scene card test checks the status dword: not complete with
+         two bottom levels missing, complete once they are built, and still
+         complete a frame later, with the static one verified;
+       - the table layout has a unit test;
+       - the guided shader tests cover the table's contract.
+
+       Not tested: a game run.
+   - **Left for later**:
+     - top levels that share bottom levels (a near and a far one) each
+       build their own host copies;
+     - a top level's view slot is not given back when its scene goes;
+     - a bottom level the scenes still list after the title has freed its
+       memory could cover a new top level there (that top level's walks
+       would keep a floor that is not theirs);
+     - the memory the host structures take (piece 5 measures it).
    - **Where the top level's address comes from** (read from the 14
      saved programs of rt-1129, `rt-shaders-1129/*.sp3.txt`): each top
      walk starts from a four-dword *view* the program loads. The address

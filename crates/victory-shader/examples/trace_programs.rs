@@ -74,6 +74,30 @@ fn main() {
                 continue;
             }
             found += 1;
+            // With the walks guided: whether it translates, and the views
+            // whose title address it asks the host for (where its top
+            // levels come from).
+            victory_shader::emit::set_guided_walks(true);
+            let guided = match victory_shader::emit::translate(&bytes) {
+                Ok(s) => {
+                    use victory_shader::RootType;
+                    use victory_shader::emit::{SLOT_SCENES, USER_VIEW_ADDRESS};
+                    let views: Vec<String> = s
+                        .user_data
+                        .iter()
+                        .filter(|u| u.root == RootType::Other(USER_VIEW_ADDRESS))
+                        .map(|u| format!("table {} dword {:#x}", u.slot, u.dword))
+                        .collect();
+                    format!(
+                        "guided: scenes {}, view addresses [{}]",
+                        s.root_srvs.contains(&SLOT_SCENES),
+                        views.join(", ")
+                    )
+                }
+                Err(e) => format!("guided: not translated ({e})"),
+            };
+            victory_shader::emit::set_guided_walks(false);
+            println!("  {guided}");
             let stem = path.file_stem().unwrap().to_string_lossy();
             let listing: String = code
                 .iter()
