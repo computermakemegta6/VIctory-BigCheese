@@ -177,14 +177,13 @@ thread_local! {
 /// that picks its sources by index: whatever was not on the card then was
 /// baked as nothing, once, for the run. On the console a texture is there
 /// when its bytes are.
+///
+/// 40 ms a frame early and 10 s before a bake: every launcher's
+/// `VICTORY_EARLY_TEXTURES_MS` and `VICTORY_BAKE_TEXTURES_MS` (cool_fox
+/// measured that faces were baked whole with no slower frames; 12 and 250
+/// before).
 fn early_budgets() -> (u64, u64) {
-    static MS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| {
-        let ms = |name: &str, default: u64| {
-            std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
-        };
-        (ms("VICTORY_EARLY_TEXTURES_MS", 12), ms("VICTORY_BAKE_TEXTURES_MS", 250))
-    })
+    (40, 10_000)
 }
 
 /// Whether a draw of the title's bake finds the textures it picks by index

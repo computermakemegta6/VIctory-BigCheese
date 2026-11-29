@@ -1577,10 +1577,10 @@ impl Budget {
 }
 
 /// Whether host command allocators are taken anew now and then
-/// (on by default; `VICTORY_ALLOCATOR_TRIM=0` turns it off; from the memory stack's
+/// (from the memory stack's
 /// "allocator trim"). A D3D12 command allocator never gives back the memory
 /// of the most its list ever recorded into it: a list that once took a
-/// loading frame's commands keeps that for the run. With the switch a list's
+/// loading frame's commands keeps that for the run. A list's
 /// reset (and a prelude's of its own, before it records again: the only
 /// moments its allocator holds nothing that runs) takes a new allocator when
 /// the one it has is `VICTORY_ALLOCATOR_TRIM_S` seconds old (30), and the old
@@ -1588,13 +1588,9 @@ impl Budget {
 pub(crate) fn allocator_trim() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
-        std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_none_or(|v| v != "0").then(|| {
-            std::env::var("VICTORY_ALLOCATOR_TRIM_S")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(30u64)
-                .clamp(5, 3600)
-        })
+        Some(
+            std::env::var("VICTORY_ALLOCATOR_TRIM_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30u64).clamp(5, 3600),
+        )
     })
 }
 
