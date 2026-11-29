@@ -1,0 +1,74 @@
+# Every push to amd: victory.exe built and packed like a release zip, put
+# on the pre-release `amd-latest` (made again each time, at the pushed
+# commit). Launchers with "Test builds" ticked update from it
+# (bigcheese/launcher/launcher.ps1); a pre-release is never GitHub's
+# "latest" release, so everyone else stays on the numbered releases.
+name: amd build
+
+on:
+  push:
+    branches: [amd]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# A newer push makes the build in progress pointless.
+concurrency:
+  group: amd-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked -p victory
+
+      - name: Pack
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = 'out\VIctory-BigCheese'
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          # The launchers, without the release number and the icon maker.
+          Copy-Item bigcheese\* $pkg -Recurse -Exclude version.txt, make-icon.ps1, *.lnk
+          Remove-Item "$pkg\launcher\make-icon.ps1", "$pkg\*.lnk" -ErrorAction SilentlyContinue
+          Set-Content "$pkg\version.txt" "amd-$env:GITHUB_SHA" -Encoding ASCII
+          Copy-Item installer\early-pipelines.txt $pkg
+          Copy-Item LICENSE "$pkg\LICENSE.txt"
+          Copy-Item target\release\victory.exe $pkg
+          & .\scripts\get-agility-sdk.ps1 -Dest $pkg
+          # The AMD FidelityFX DLLs and the D3D12 note are not in the
+          # repository (text only): from the newest numbered release.
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern VIctory-BigCheese-win64.zip --dir stable
+          Expand-Archive stable\VIctory-BigCheese-win64.zip stable\x
+          $from = (Get-ChildItem stable\x -Recurse -Filter BigCheese-Launcher.cmd | Select-Object -First 1).DirectoryName
+          Copy-Item "$from\fsr" $pkg -Recurse
+          if (Test-Path "$from\D3D12\README.txt") { Copy-Item "$from\D3D12\README.txt" "$pkg\D3D12" }
+          Compress-Archive -Path $pkg -DestinationPath out\VIctory-BigCheese-win64.zip
+          Get-ChildItem $pkg -Recurse -File | ForEach-Object { '{0,12} {1}' -f $_.Length, $_.FullName.Substring((Resolve-Path $pkg).Path.Length + 1) }
+
+      - name: Publish amd-latest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $short = $env:GITHUB_SHA.Substring(0, 7)
+          $subject = git log -1 --format=%s
+          gh release delete amd-latest --repo $env:GITHUB_REPOSITORY --cleanup-tag --yes 2>$null
+          $notes = @"
+          Test build of the amd branch at $short: $subject
+
+          Built automatically from every push to amd; not a numbered release. Tick **Test builds** in the launcher to get these, or download the zip and open BigCheese-Launcher.cmd. The package contains no game files.
+          "@
+          gh release create amd-latest out\VIctory-BigCheese-win64.zip --repo $env:GITHUB_REPOSITORY --prerelease --target $env:GITHUB_SHA --title "amd test build $short" --notes $notes

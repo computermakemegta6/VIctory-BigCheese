@@ -161,13 +161,25 @@ $title.Controls[0].TextAlign = 'MiddleCenter'
 # which copies it over this folder once the launcher has closed (the
 # settings, the game folder and the saves are not in the zip and stay).
 # Without version.txt (a play or build folder) nothing is asked.
+# Test builds (the "Test builds" tick, settings.txt updates=amd): instead of
+# the numbered releases, the pre-release amd-latest, which GitHub Actions
+# makes again at every push to the amd branch (.github/workflows/
+# amd-build.yml); its zip's version.txt is amd-<commit>, and a build of
+# another commit is offered (also in a folder without version.txt).
 # BIGCHEESE_UPDATE_FEED: a release's JSON file instead of GitHub's (tests);
 # BIGCHEESE_UPDATE_TEST=1: no questions, and the launcher is not started again.
 $versionFile = Join-Path $root 'version.txt'
 $updateDir = Join-Path $root '.update'
 $zipName = 'VIctory-BigCheese-win64.zip'
-$feed = $(if ($env:BIGCHEESE_UPDATE_FEED) { $env:BIGCHEESE_UPDATE_FEED } else { 'https://api.github.com/repos/computermakemegta6/VIctory-BigCheese/releases/latest' })
+$releases = 'https://api.github.com/repos/computermakemegta6/VIctory-BigCheese/releases'
 $testing = $env:BIGCHEESE_UPDATE_TEST -eq '1'
+function Get-Have { if (Test-Path -LiteralPath $versionFile) { ((Get-Content -LiteralPath $versionFile -TotalCount 1) -as [string]).Trim() } else { '' } }
+if (-not $settings.updates) { $settings.updates = $(if ((Get-Have) -like 'amd-*') { 'amd' } else { 'releases' }) }
+function Get-Feed {
+    if ($env:BIGCHEESE_UPDATE_FEED) { return $env:BIGCHEESE_UPDATE_FEED }
+    if ($settings.updates -eq 'amd') { return "$releases/tags/amd-latest" }
+    return "$releases/latest"
+}
 $updateState = [hashtable]::Synchronized(@{ phase = 'idle' })
 
 function ConvertTo-Version([string]$tag) {
@@ -196,6 +208,7 @@ $checkWork = {
         $asset = @($json.assets | Where-Object { $_.name -eq 'VIctory-BigCheese-win64.zip' })[0]
         if (-not $asset) { throw 'the newest release has no VIctory-BigCheese-win64.zip' }
         $s.tag = [string]$json.tag_name
+        $s.commit = [string]$json.target_commitish
         $s.url = [string]$asset.browser_download_url
         $s.digest = [string]$asset.digest
         $s.size = [long]$asset.size
@@ -258,7 +271,7 @@ function Start-Update {
     $mb = [math]::Round($updateState.size / 1MB)
     if (-not $testing) {
         $answer = [System.Windows.Forms.MessageBox]::Show($form,
-            "Download VIctory-BigCheese $($updateState.tag) ($mb MB) from GitHub and put it in this folder?`n`nYour settings, game folder and saves stay. The launcher closes and opens again when it is done.",
+            "Download VIctory-BigCheese $($updateState.name) ($mb MB) from GitHub and put it in this folder?`n`nYour settings, game folder and saves stay. The launcher closes and opens again when it is done.",
             'Update', 'YesNo', 'Question')
         if ($answer -ne 'Yes') { return }
     }
@@ -287,10 +300,22 @@ $updateTimer.Add_Tick({
     switch ($updateState.phase) {
         'checked' {
             $updateState.phase = 'shown'
-            $have = ConvertTo-Version ((Get-Content -LiteralPath $versionFile -TotalCount 1) -as [string])
-            $new = ConvertTo-Version $updateState.tag
-            if ($have -and $new -and $new -gt $have -and $updateState.digest -match '^sha256:[0-9a-fA-F]{64}$') {
-                $updateText.Text = "VIctory-BigCheese $($updateState.tag) is out (you have $((Get-Content -LiteralPath $versionFile -TotalCount 1).Trim()))."
+            $haveText = Get-Have
+            if ($updateState.tag -eq 'amd-latest') {
+                # A test build: any other commit than the one here.
+                $commit = $updateState.commit
+                $updateState.name = "test build $($commit.Substring(0, [math]::Min(7, $commit.Length)))"
+                $newer = $commit -match '^[0-9a-f]{40}$' -and $haveText -ne "amd-$commit"
+            } else {
+                # A release: a higher number, or any release over a test build.
+                $updateState.name = $updateState.tag
+                $have = ConvertTo-Version $haveText
+                $new = ConvertTo-Version $updateState.tag
+                $newer = $new -and $(if ($have) { $new -gt $have } else { $haveText -like 'amd-*' })
+            }
+            $shown = $(if ($haveText -like 'amd-*') { "test build $($haveText.Substring(4, [math]::Min(7, $haveText.Length - 4)))" } elseif ($haveText) { $haveText } else { 'a build of your own' })
+            if ($newer -and $updateState.digest -match '^sha256:[0-9a-fA-F]{64}$') {
+                $updateText.Text = "VIctory-BigCheese $($updateState.name) is out (you have $shown)."
                 $updateText.ForeColor = $cheese
                 $updateBar.Visible = $true
                 if ($testing) { Start-Update }
@@ -304,7 +329,7 @@ $updateTimer.Add_Tick({
             if ($testing) { $form.Close() }
         }
         'downloading' {
-            $updateText.Text = 'Downloading {0}: {1:N0} of {2:N0} MB' -f $updateState.tag, ($updateState.got / 1MB), ($updateState.size / 1MB)
+            $updateText.Text = 'Downloading {0}: {1:N0} of {2:N0} MB' -f $updateState.name, ($updateState.got / 1MB), ($updateState.size / 1MB)
         }
         'verifying' { $updateText.Text = 'Checking the download...' }
         'unpacking' { $updateText.Text = 'Unpacking...' }
@@ -322,11 +347,22 @@ $updateTimer.Add_Tick({
         }
     }
 })
-if ((Test-Path -LiteralPath $versionFile) -and -not $env:BIGCHEESE_LAUNCHER_SHOT) {
+function Start-Check {
+    if ($env:BIGCHEESE_LAUNCHER_SHOT) { return }
+    # Not while an update is being fetched or put in place.
+    if ($updateState.phase -in 'downloading', 'verifying', 'unpacking', 'ready', 'applying') { return }
+    $updateBar.Visible = $false
+    $updateButton.Enabled = $true
+    if ($settings.updates -ne 'amd' -and -not (Test-Path -LiteralPath $versionFile)) {
+        $updateTimer.Stop()
+        $updateState.phase = 'idle'
+        return
+    }
     $updateState.phase = 'checking'
-    Start-Background $checkWork $feed
+    Start-Background $checkWork (Get-Feed)
     $updateTimer.Start()
 }
+Start-Check
 
 # ------------------------------------------------------------ page 1: game folder
 $page1 = New-Panel ($form.ClientSize.Height - 232) 220
@@ -340,6 +376,14 @@ $page1.Controls.Add($folderBox)
 $folderState = New-Label $page1 '' 14 90 ($page1.Width - 28) 40 $small ([System.Drawing.Color]::White)
 $browse = New-Button $page1 'Browse...' 14 140 120 34 $false
 $next = New-Button $page1 'Next' ($page1.Width - 134) 140 120 34 $true
+# Updates from every change on the amd branch instead of the numbered
+# releases (see "updates" above).
+$testBuilds = New-Check $page1 'Test builds (every change on the amd branch)' '' 184 ($settings.updates -eq 'amd')
+$testBuilds.Add_CheckedChanged({
+    $settings.updates = $(if ($testBuilds.Checked) { 'amd' } else { 'releases' })
+    Save-Settings
+    Start-Check
+})
 
 function Update-Folder {
     $dir = $folderBox.Text.Trim().Trim('"')

@@ -42,6 +42,10 @@ Updates (from v2.3.4 on)
   extracted by hand. The launcher only asks GitHub when version.txt is next
   to BigCheese-Launcher.cmd (every release zip has it); delete version.txt
   and it never asks.
+  Test builds: tick "Test builds" on the first page and the Update bar offers
+  the newest build of the amd branch instead, made automatically from every
+  change pushed there (the pre-release "amd-latest" on GitHub). These are
+  untested; untick it to go back to the numbered releases.
 
 Which launcher? (in the Other-Launchers folder)
   Play-16GB-RAM.cmd  the 16 GB tweaks: the game sees a Series S (about 7.6 GB
