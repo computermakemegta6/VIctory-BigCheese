@@ -589,6 +589,52 @@ pub(crate) fn ram_sample() -> Option<(u64, u64, u64, u64, u64, u64)> {
     ))
 }
 
+/// A floor under the process's working set (`VICTORY_WORKING_SET_MB=<n>`,
+/// n of 1024 or more; off without it): Windows keeps at least that much of
+/// our pages in the PC's memory, and when it runs short takes other
+/// programs' first. With the PC's memory full the title's pages were taken
+/// from it while it ran (the working set fell from 4.7 GB to 2-3 GB), and
+/// the copies that read them again took up to a second a frame (spin test
+/// base2, 30 Nov 2026). Set once; a size Windows refuses is tried 512 MB
+/// smaller, down to 1 GB.
+#[cfg(windows)]
+fn hold_working_set() {
+    use windows_sys::Win32::System::Memory::{
+        QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(asked) = std::env::var("VICTORY_WORKING_SET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&mb| mb >= 1024)
+        else {
+            return;
+        };
+        let mut mb = asked;
+        while mb >= 1024 {
+            let least = mb << 20;
+            // SAFETY: our own process; the most (twice the least) is only a
+            // soft limit with `QUOTA_LIMITS_HARDWS_MAX_DISABLE`.
+            let held = unsafe {
+                SetProcessWorkingSetSizeEx(
+                    GetCurrentProcess(),
+                    least,
+                    least.saturating_mul(2),
+                    QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+                )
+            } != 0;
+            if held {
+                tracing::info!(asked, held = mb, "the PC keeps this many MB of ours in its memory at least (VICTORY_WORKING_SET_MB)");
+                return;
+            }
+            mb -= 512;
+        }
+        tracing::warn!(asked, error = %std::io::Error::last_os_error(), "Windows keeps no working set floor (VICTORY_WORKING_SET_MB)");
+    });
+}
+
 /// How many references are held on a host object (its COM count): ours
 /// all, since the host's views and commands hold none. A buffer or texture
 /// with one is held by its owner alone: no descriptor slot keeps it
@@ -10316,6 +10362,7 @@ impl Meter {
                     );
                 }
                 sweep_line();
+                hold_working_set();
                 // Where the memory is, the card's and the PC's: release builds
                 // had no line of it, and a run on a 16 GB PC with a 16 GB card
                 // was to be brought to 8 GB of the card and 13 GB of the PC
