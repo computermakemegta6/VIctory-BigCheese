@@ -689,11 +689,14 @@ fn sweep_line() {
         return;
     }
     let part = SWEEP_PARTS.get((slowest >> 32) as usize).copied().unwrap_or("?");
+    let [looked, went, bytes] = [0, 1, 2].map(|i| crate::resource::SWEPT[i].swap(0, Ordering::Relaxed));
     tracing::info!(
-        "the sweep (once a second, on the submitting thread): {n} in 5 s, {:.2} ms each, the longest {:.1} ms ({part} {:.1} ms of it)",
+        "the sweep (once a second, on the submitting thread): {n} in 5 s, {:.2} ms each, the longest {:.1} ms ({part} {:.1} ms of it); \
+         host copies of textures looked at {looked}, let go {went} ({} MB)",
         us as f64 / 1e3 / n as f64,
         most as f64 / 1e3,
         (slowest & 0xffff_ffff) as f64 / 1e3,
+        bytes >> 20,
     );
 }
 
