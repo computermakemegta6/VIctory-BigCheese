@@ -784,14 +784,9 @@ pub(crate) fn take_frame() -> Vec<String> {
     std::mem::take(&mut *FRAME.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// The draws dropped since [`take_dropped`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn dropped_now() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
-}
-
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
-/// (no host pipeline) since the last call.
+/// (no host pipeline) since the last call; not the structure builder's
+/// stages left out ([`builder_left_out`]).
 pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
@@ -799,6 +794,12 @@ pub(crate) fn take_dropped() -> u64 {
 /// Monotonic total of draws/dispatches dropped (for per-frame CSV telemetry).
 pub(crate) fn dropped_total() -> u64 {
     DROPPED_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Monotonic total of the structure builder's stages left out (see
+/// [`LEFT_OUT`]).
+pub(crate) fn builder_left_out() -> u64 {
+    LEFT_OUT.load(Ordering::Relaxed)
 }
 
 fn count_drop() {
@@ -1071,6 +1072,15 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Since the start: dispatches of the console's ray-tracing structure
+/// builder left out while it does not run (`pipeline::builder_runs`; off
+/// without `VICTORY_BVH_BUILDER=1`, which is the title's ray tracing off).
+/// Not dropped draws: they were counted as such, and the window title's
+/// "skipped" showed 150 to 1,000 a frame in the city while no draw of the
+/// scene was left out (runs nb1, nb1ws and two still runs, 30 Nov: every
+/// drop the log named was one of them, apart from the shader
+/// `VICTORY_SKIP_PIPELINES` names, under one a frame).
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Records the drop reason (both release and diagnostics) and marks the last
 /// traced draw in diagnostics builds.
@@ -3207,7 +3217,7 @@ impl State {
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            count_drop();
+            LEFT_OUT.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_why_key(1, || {
                 "rt_builder_off: a stage of the ray-tracing structure builder, which is off".to_owned()
             });

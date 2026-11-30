@@ -10037,6 +10037,16 @@ struct Meter {
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
+    /// Draws dropped so far (`draw::dropped_total`: no host pipeline for
+    /// them), for the window title's "skipped".
+    skipped: u64,
+    /// Stages of the console's ray-tracing structure builder left out so
+    /// far (`draw::builder_left_out`), shown apart from "skipped".
+    left_out: u64,
+    /// Frames frame generation made so far, at the last title.
+    generated: u64,
+    /// Titles in a row with frame generation on and no frame made.
+    fg_idle: u32,
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
@@ -10053,9 +10063,46 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
+            skipped: crate::draw::dropped_total(),
+            left_out: crate::draw::builder_left_out(),
+            generated: 0,
+            fg_idle: 0,
             logged: now,
             caption: None,
             csv: FrameCsv::open_from_env(),
+        }
+    }
+
+    /// Frame generation for the window title, once a second. It makes frames
+    /// from the game's FidelityFX upscales (their depth and motion), so where
+    /// the game upscales without FidelityFX it makes none whether it is FSR
+    /// 4's or 3's: on the Xbox Series X profile the game draws at 2560x1440
+    /// and never asks for an upscale, on Series S it upscales 1280x720 to
+    /// 1920x1080 (spin tests fgx4 and ws6g, 30 Nov 2026). The title says so,
+    /// and the log once after a minute of it.
+    fn frame_generation_note(&mut self) -> &'static str {
+        let (_, generated) = crate::framegen::hud_status();
+        let made = generated > self.generated;
+        self.generated = generated;
+        match (crate::framegen::enabled(), crate::framegen::paused()) {
+            (false, _) => "",
+            (true, true) => {
+                self.fg_idle = 0;
+                " | FG off (F7 = on)"
+            }
+            (true, false) if made => {
+                self.fg_idle = 0;
+                " | FG on (F7 = off)"
+            }
+            (true, false) => {
+                self.fg_idle += 1;
+                if self.fg_idle == 60 {
+                    tracing::warn!(
+                        "FidelityFX frame generation is on, but the game has given it no FidelityFX upscale for a minute: it makes frames from those, so it makes none (the Xbox Series X profile draws without one; Series S has them)"
+                    );
+                }
+                " | FG on, idle: no FSR upscale from the game (F7 = off)"
+            }
         }
     }
 
@@ -10106,7 +10153,12 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        let dropped = crate::draw::dropped_total();
+        let skipped = dropped.saturating_sub(self.skipped) as f64 / frames;
+        let builder = crate::draw::builder_left_out();
+        let left_out = builder.saturating_sub(self.left_out) as f64 / frames;
+        (self.since, self.frames, self.drawn, self.skipped, self.left_out) =
+            (std::time::Instant::now(), 0, drawn, dropped, builder);
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
         // ([`meter_lines`]), not by the presenting thread, the lane: about
@@ -10439,6 +10491,7 @@ impl Meter {
                     }
                 }
         });
+        let fg = self.frame_generation_note();
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];
@@ -10461,13 +10514,13 @@ impl Meter {
                 " | KBM: driving, W gas (F/F5 = on foot)"
             }
         };
-        let fg = match (crate::framegen::enabled(), crate::framegen::paused()) {
-            (false, _) => "",
-            (true, false) => " | FG on (F7 = off)",
-            (true, true) => " | FG off (F7 = on)",
-        };
         let dxr = crate::dxr::live::status().title();
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame | {dxr}{fg}{kbm}");
+        // "skipped": draws the host could not run (no host pipeline: its
+        // shaders not made yet, or refused), as the log's "dropped". The
+        // stages of the console's ray-tracing structure builder that do not
+        // run are no draws of the scene: they go with the ray tracing status.
+        let builder = if left_out >= 0.5 { format!(" ({left_out:.0} RT builder stages/frame not run)") } else { String::new() };
+        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame, {skipped:.0} skipped | {dxr}{builder}{fg}{kbm}");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

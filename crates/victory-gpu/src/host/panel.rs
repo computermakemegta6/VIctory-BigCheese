@@ -458,7 +458,9 @@ impl Counters {
             get(&COPY_BACK[0]),
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
-            crate::draw::dropped_now(),
+            // The total, not the count the log line takes back each second
+            // (`draw::take_dropped`), which left the panel short.
+            crate::draw::dropped_total(),
             record_ns,
             crate::draw::drawn(),
         ])
@@ -684,7 +686,10 @@ fn paint_hud(s: &Snapshot) -> Canvas {
 
     // VICTORY
     c.text(14, 308, 2, LABEL, "VICTORY");
-    let vic_line = format!("COMMIT {:.1} GiB | DROP {}", s.proc_ram_gb, s.dropped);
+    // Draws a frame the host could not run (no host pipeline for them); not
+    // the ray-tracing structure builder's stages while it is off
+    // (`draw::builder_left_out`).
+    let vic_line = format!("COMMIT {:.1} GiB | SKIPPED {}", s.proc_ram_gb, s.dropped);
     c.text_sep(val_x, 308, 2, WHITE, &trunc(&vic_line, max_chars));
 
     // RAM
