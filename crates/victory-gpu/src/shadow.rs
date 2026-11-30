@@ -587,9 +587,34 @@ static DEMOTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn note_demote_room(video: Option<[u64; 4]>) {
     let over = textures_first()
         && windows_on_card_bytes() > 0
-        && video.is_some_and(|[budget, used, ..]| used > window_card_line(budget, (textures_first_percent() + 4).min(95)));
+        && video.is_some_and(|[budget, used, ..]| {
+            windows_used(budget, used) > window_card_line(budget, (textures_first_percent() + 4).min(95))
+        });
     DEMOTE.store(over, Ordering::Relaxed);
 }
+
+/// The card's use as the windows' rules see it (where a new window goes,
+/// when windows move down to the PC's memory or up again): `used` less the
+/// free room in the blocks of textures (`crate::pool::texture_room`), which
+/// new textures fill before the card's use grows, as the texture rules count
+/// it (`crate::resource`). Over [`WINDOWS_USED_CEILING`] percent of the
+/// budget the whole use counts, so windows never fill the card past it.
+/// Counted whole, windows moved to the PC's memory while the blocks of
+/// textures had 2.5 GB free: on a 16 GB PC with its memory full, 1.5 GB of
+/// windows went from the card to the PC's memory in two minutes of spinning
+/// in the city, our pages were paged out (working set 2 GB) and the copies
+/// took 62 ms a frame (spin test base3, 30 Nov 2026).
+fn windows_used(budget: u64, used: u64) -> u64 {
+    windows_used_with(budget, used, crate::pool::texture_room())
+}
+
+/// [`windows_used`] with the blocks' free room given.
+fn windows_used_with(budget: u64, used: u64, room: u64) -> u64 {
+    if used > budget / 100 * WINDOWS_USED_CEILING { used } else { used.saturating_sub(room) }
+}
+
+/// See [`windows_used`]: percent of the card's budget.
+const WINDOWS_USED_CEILING: u64 = 90;
 
 /// The most bytes of windows moved down to the PC's memory a second
 /// (`VICTORY_WINDOW_DEMOTE_MB`, 256 unless set): each is a new buffer and a
@@ -658,7 +683,22 @@ fn window_card_line(budget: u64, percent: u64) -> u64 {
 
 #[cfg(test)]
 mod window_card_tests {
-    use super::{window_card_line, window_card_percent_of};
+    use super::{WINDOWS_USED_CEILING, window_card_line, window_card_percent_of, windows_used_with};
+
+    /// The windows' rules count the blocks of textures' free room as free,
+    /// up to the ceiling; past it, all the card's use.
+    #[test]
+    fn free_texture_room_is_not_counted_as_used_under_the_ceiling() {
+        let budget = 14_220u64 << 20;
+        let used = budget / 100 * 84;
+        let room = 2_500 << 20;
+        assert_eq!(windows_used_with(budget, used, room), used - room);
+        assert!(windows_used_with(budget, used, room) < window_card_line(budget, 82));
+        assert_eq!(windows_used_with(budget, used, used + 1), 0);
+        let full = budget / 100 * WINDOWS_USED_CEILING + 1;
+        assert_eq!(windows_used_with(budget, full, room), full);
+        assert_eq!(windows_used_with(budget, used, 0), used);
+    }
 
     /// The switch is read as a percentage between 50 and 95, and anything
     /// else leaves the line where it was.
@@ -794,7 +834,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory() {
         let (cap, line) = window_mapped_limits(budget);
-        if used + size > line {
+        if windows_used(budget, used) + size > line {
             return None;
         }
         most = cap;
@@ -862,7 +902,7 @@ fn note_promote_room(video: Option<[u64; 4]>) {
     let room = window_mapped_most() > 0
         && video.is_some_and(|[budget, used, ..]| {
             let (most, line) = window_mapped_limits(budget);
-            WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) + WINDOW <= most && used + PROMOTE_MARGIN < line
+            WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) + WINDOW <= most && windows_used(budget, used) + PROMOTE_MARGIN < line
         });
     PROMOTE_ROOM.store(room, Ordering::Relaxed);
 }
@@ -918,7 +958,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > window_card_line(budget, window_card_percent())
+        && windows_used(budget, used) + size > window_card_line(budget, window_card_percent())
     {
         return None;
     }
@@ -3536,7 +3576,9 @@ pub(crate) fn let_go_idle() {
         note_promote_room(video);
         note_demote_room(video);
         let mapped_idle_ms = match video {
-            Some([budget, used, ..]) if used < window_card_line(budget, window_card_percent()) => idle_ms.max(60_000),
+            Some([budget, used, ..]) if windows_used(budget, used) < window_card_line(budget, window_card_percent()) => {
+                idle_ms.max(60_000)
+            }
             _ => idle_ms,
         };
         // Idle copies that a slot or a list still holds (for the memory
