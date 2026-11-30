@@ -1805,6 +1805,7 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        let _copies = crate::timeline::span("a draw: vertex and index copies");
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -1883,11 +1884,14 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        // (For the timeline: where a long draw or dispatch spends its time.)
+        let mut part = crate::timeline::span("binding: textures picked by index");
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
+        part.next("binding: heaps, root signature, pipeline");
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
@@ -1986,7 +1990,9 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            part.next("binding: the tables' slots");
             let made = self.tables(list, &t.tables, compute);
+            part.next("binding: root views and constants");
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2009,7 +2015,10 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
+                part.next("binding: title memory by address");
+                let ready = self.memory_ready(list, t, compute, use_);
+                part.next("binding: root views and constants");
+                let Some(ready) = ready else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -4475,6 +4484,8 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
+        // (For the timeline: where a long indirect execution spends its time.)
+        let mut part = crate::timeline::span("indirect: the arguments' copies");
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why(2, "arguments outside title buffers");
             return false;
@@ -4584,6 +4595,7 @@ impl State {
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
                 let need_uav = !self.uav_clean;
+                part.next("indirect: clamped");
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead_with_barrier(list, (&args.buffer, offset), (kind, step, records), need_uav)
                 } else {
@@ -4611,12 +4623,14 @@ impl State {
                 (bounded, 0)
             }
         };
+        part.next("indirect: the state bound");
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
+        part.next("indirect: recorded and after");
         if !ran {
             why(7, "prepare failed");
             return false;
