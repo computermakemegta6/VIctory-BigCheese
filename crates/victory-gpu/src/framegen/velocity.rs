@@ -20,22 +20,33 @@
 //! (`e2d6ef45c2cec159`), and what is there at the present is what its TAA,
 //! and on Series S its upscale, reads.
 //!
+//! The HUD: the title draws it into a 3840x2160 texture of its own and lays
+//! that on the frame in one fullscreen draw ([`HUD_DRAW`], blending one and
+//! inverse source alpha). Once it has drawn its world, the frame is copied
+//! just before that draw and given to frame generation as its HUD-less
+//! colour: it makes its frames from the scene and takes the HUD from the
+//! real frame where the two differ, so the HUD is not smeared.
+//!
 //! On Series S none of this runs: the title makes an upscaler at boot,
 //! before it draws its world (`external::upscaler_made`), and its upscales
 //! stay frame generation's inputs. Nor does it while frame generation is
 //! paused.
 
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Instant;
 
-use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R16G16_FLOAT,
     DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_R32_TYPELESS,
-    DXGI_FORMAT_R32G8X24_TYPELESS,
+    DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
 };
 
-use super::{Inputs, camera};
+use super::{HOST_NON_PIXEL_SHADER_RESOURCE, Inputs, camera};
 use crate::external::FrameInputs;
 use crate::host::HostList;
 use crate::object::This;
@@ -43,6 +54,8 @@ use crate::resource::HostTexture;
 
 /// The title's velocity pass (1.0.2.1), by both its shaders.
 pub(crate) const VELOCITY_PASS: [&str; 2] = ["4adcfeaa24ae6450", "9ab96b7a002d6ac8"];
+/// The title's draw that lays its HUD on the frame, by both its shaders.
+pub(crate) const HUD_DRAW: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// The velocity pass's constants.
 const BUFFER_SIZE: u32 = 480;
@@ -54,6 +67,7 @@ const DEPTH_INFINITE: u32 = 1 << 4;
 const TEXTURE_2D: u32 = 2;
 const FFX_R16G16_FLOAT: u32 = 18;
 const FFX_R32_FLOAT: u32 = 28;
+const FFX_R8G8B8A8_UNORM: u32 = 10;
 const USAGE_READ_ONLY: u32 = 0;
 const USAGE_UAV: u32 = 2;
 /// The host formats a 32-bit depth texture's copy can have.
@@ -138,8 +152,8 @@ fn describe(copy: &HostTexture, kind: Kind, render: [u32; 2]) -> Option<[u32; 8]
     Some([TEXTURE_2D, format, width, height, 1, 1, 0, usage])
 }
 
-/// Whether frame generation takes the title's velocity pass: it is on, and
-/// the title made no upscaler.
+/// Whether frame generation takes the title's velocity pass and HUD draw:
+/// it is on, and the title made no upscaler.
 pub(crate) fn wanted() -> bool {
     super::enabled() && !crate::external::title_made_an_upscaler()
 }
@@ -152,6 +166,9 @@ pub(crate) fn active() -> bool {
 
 /// What the last submitted velocity pass gives the next present.
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
+/// A velocity pass gave frame generation its inputs: the title draws its
+/// world (on Series S never, its upscaler comes first).
+static SEEN: AtomicBool = AtomicBool::new(false);
 
 fn warn_once(once: &Once, why: impl FnOnce() -> String) {
     once.call_once(|| tracing::warn!("FidelityFX frame generation: {}; no frames from the velocity pass", why()));
@@ -211,6 +228,7 @@ pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2
         },
         pose: camera::pose(&words, viewport),
     };
+    SEEN.store(true, Ordering::Relaxed);
     list.defer_host(move || {
         *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(inputs.clone());
     });
@@ -225,6 +243,132 @@ pub(crate) fn take() -> Option<Inputs> {
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
     inputs.frame.frame_time_ms = last.map_or(1000.0 / 30.0, |at| (now - at).as_secs_f32() * 1000.0);
     Some(inputs)
+}
+
+/// The frame the title drew before its HUD: filled in the title's list just
+/// before its HUD draw, and read by the proxy's Present, where frame
+/// generation runs on the same queue. One texture does: presents go in line
+/// with the submissions (`queue::behind`), so the Present that reads it has
+/// sent its work before the next frame's lists that fill it again.
+static HUDLESS: Mutex<Option<Arc<HostTexture>>> = Mutex::new(None);
+/// A HUD-less frame was submitted since the last present.
+static HUDLESS_SUBMITTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title's HUD draw is to be preceded by a copy of its frame:
+/// the velocity pass is read ([`active`]) and the title has drawn one, so
+/// not before its first frame of the world (it lays the HUD on its boot
+/// screens and menus as well).
+pub(crate) fn hudless_wanted() -> bool {
+    active() && SEEN.load(Ordering::Relaxed)
+}
+
+/// Before the title's HUD draw into `target`, recorded into `list`: the
+/// frame copied as it is without the HUD, for the next present.
+pub(crate) fn copy_hudless(list: &HostList, target: This) {
+    const COPY_SOURCE: u32 = 0x800;
+    const COPY_DEST: u32 = 0x400;
+    static FORMAT: Once = Once::new();
+    let Some(source) = crate::resource::host_copy(target) else { return };
+    // SAFETY: a live texture.
+    let desc = unsafe { source.texture.GetDesc() };
+    // The proxy swap chain is RGBA8 (`Presentation::create`), and a
+    // HUD-less colour has its format.
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+        || desc.MipLevels != 1
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+    {
+        FORMAT.call_once(|| {
+            tracing::warn!(
+                format = desc.Format.0,
+                width = desc.Width,
+                height = desc.Height,
+                "FidelityFX frame generation: the title's HUD is drawn on a frame that is not plain RGBA8; its frames interpolate the HUD"
+            );
+        });
+        return;
+    }
+    let Some(hudless) = hudless_texture(&desc) else { return };
+    crate::list::ensure_state(list, target, COPY_SOURCE);
+    // SAFETY: an open list; both textures are live, the list's states
+    // hold them.
+    unsafe {
+        if let Some(barrier) = list.move_texture(&hudless, COPY_DEST) {
+            list.list.ResourceBarrier(&[barrier]);
+        }
+        list.list.CopyResource(&hudless.texture, &source.texture);
+        if let Some(barrier) = list.move_texture(&hudless, HOST_NON_PIXEL_SHADER_RESOURCE) {
+            list.list.ResourceBarrier(&[barrier]);
+        }
+    }
+    list.keep(&hudless.texture);
+    list.defer_host(|| HUDLESS_SUBMITTED.store(true, Ordering::Release));
+}
+
+/// At a present: the HUD-less frame, if one was submitted since the last.
+pub(crate) fn take_hudless() -> Option<Arc<HostTexture>> {
+    if !HUDLESS_SUBMITTED.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The FidelityFX description of the HUD-less texture `texture`.
+pub(crate) fn hudless_description(texture: &HostTexture) -> [u32; 8] {
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.texture.GetDesc() };
+    [TEXTURE_2D, FFX_R8G8B8A8_UNORM, desc.Width as u32, desc.Height, 1, 1, 0, USAGE_READ_ONLY]
+}
+
+/// The HUD-less texture for frames like `desc`: the one made before, or a
+/// new one for another size.
+fn hudless_texture(desc: &D3D12_RESOURCE_DESC) -> Option<Arc<HostTexture>> {
+    let mut held = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(texture) = held.as_ref() {
+        // SAFETY: a live texture.
+        let have = unsafe { texture.texture.GetDesc() };
+        if (have.Width, have.Height, have.Format) == (desc.Width, desc.Height, desc.Format) {
+            return Some(texture.clone());
+        }
+    }
+    let host = crate::host::host()?;
+    let made_desc = D3D12_RESOURCE_DESC {
+        Alignment: 0,
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..*desc
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: a plain 2D texture description; the out pointer is ours.
+    let made = unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            crate::host::not_resident(),
+            &made_desc,
+            D3D12_RESOURCE_STATES(HOST_NON_PIXEL_SHADER_RESOURCE as i32),
+            None,
+            &mut texture,
+        )
+    };
+    if let Err(e) = made {
+        tracing::warn!(error = %e, width = desc.Width, height = desc.Height, "FidelityFX frame generation: no texture for the HUD-less colour; its frames interpolate the HUD");
+    }
+    let texture = texture?;
+    let _ = crate::host::resident(&host.device, &texture);
+    crate::host::name(&texture, || format!("frame generation's HUD-less colour {}x{}", made_desc.Width, made_desc.Height));
+    tracing::info!(
+        width = made_desc.Width,
+        height = made_desc.Height,
+        "FidelityFX frame generation: the frame before the title's HUD is its HUD-less colour"
+    );
+    let texture = HostTexture::own(texture, HOST_NON_PIXEL_SHADER_RESOURCE);
+    *held = Some(texture.clone());
+    Some(texture)
 }
 
 #[cfg(test)]

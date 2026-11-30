@@ -2885,6 +2885,13 @@ impl HostTexture {
         self.flags
     }
 
+    /// A texture of the host's own (frame generation's HUD-less colour),
+    /// in host state `state`: lists move it as they do a title texture's
+    /// host copy (`HostList::move_texture`).
+    pub(crate) fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> std::sync::Arc<HostTexture> {
+        std::sync::Arc::new(HostTexture::new(texture, state))
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);

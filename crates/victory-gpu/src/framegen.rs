@@ -5,7 +5,8 @@
 //! the depth and motion vectors and the frame's constants are kept, and
 //! those of the last submitted list feed the next present. Where the title
 //! makes no upscaler (the Xbox Series X profile), its velocity pass gives
-//! them ([`velocity`]). The presenter's swap chain is then AMD's frame
+//! them, and the frame before its HUD is the HUD-less colour
+//! ([`velocity`]). The presenter's swap chain is then AMD's frame
 //! generation proxy (`amd_fidelityfx_framegeneration_dx12.dll`), which
 //! inserts the generated frames.
 //!
@@ -13,8 +14,8 @@
 //! title's world-space camera from its velocity pass when it matches the
 //! current upscale (or, without upscales, the velocity pass's own).
 //!
-//! shortcut: an RGBA8 swap chain only; no HUD-less colour, so the UI is
-//! interpolated with the scene.
+//! shortcut: an RGBA8 swap chain only; with upscales (Series S, whose HUD
+//! is a plane of its own) no HUD-less colour.
 
 use std::ffi::{CStr, c_void};
 use std::path::Path;
@@ -620,7 +621,7 @@ impl Presentation {
             return;
         }
         if let Some(g) = &self.generator {
-            let code = g.context.configure(&mut self.config(chain, false, [0; 2]));
+            let code = g.context.configure(&mut self.config(chain, false, [0; 2], None));
             if code != OK {
                 tracing::warn!(code, "FidelityFX frame generation: not switched off");
             }
@@ -630,7 +631,10 @@ impl Presentation {
         ACTIVE_MODE.store(0, Ordering::Relaxed);
     }
 
-    fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2]) -> Configure {
+    /// The configuration for the coming present: generating or not, with
+    /// the HUD-less colour `hudless` (in the compute read state when the
+    /// Present reads it) or none.
+    fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2], hudless: Option<&HostTexture>) -> Configure {
         let generator = self.generator.as_deref().filter(|_| armed);
         Configure {
             header: header(CONFIGURE),
@@ -641,7 +645,11 @@ impl Presentation {
             generate_user: generator.map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
             enabled: armed,
             allow_async: false,
-            hudless: Resource { resource: null_mut(), description: [0; 8], state: 0 },
+            hudless: hudless.map_or(Resource { resource: null_mut(), description: [0; 8], state: 0 }, |h| Resource {
+                resource: h.texture.as_raw(),
+                description: velocity::hudless_description(h),
+                state: FFX_COMPUTE_READ,
+            }),
             flags: 0,
             only_generated: false,
             rect: [0, 0, display[0] as i32, display[1] as i32],
@@ -651,9 +659,9 @@ impl Presentation {
 
     /// Before presenting frame `frame` at `display` size: the generator
     /// configured and given the last submitted upscale's depth and motion,
-    /// or without one the velocity pass's (recorded into `list`, which runs
-    /// before the present). True if frames will be generated for this
-    /// present.
+    /// or without one the velocity pass's and the frame before the HUD
+    /// (recorded into `list`, which runs before the present). True if
+    /// frames will be generated for this present.
     pub(crate) fn prepare(
         &mut self,
         chain: &IDXGISwapChain3,
@@ -669,17 +677,23 @@ impl Presentation {
         if paused() {
             take_inputs();
             velocity::take();
+            velocity::take_hudless();
             self.disable(chain);
             return false;
         }
-        let (input, velocity_pass) = match take_inputs() {
-            Some(input) => (Some(input), false),
-            None => (velocity::take(), true),
+        let (input, hudless, velocity_pass) = match take_inputs() {
+            Some(input) => (Some(input), None, false),
+            None => (velocity::take(), velocity::take_hudless(), true),
         };
         let Some(input) = input.filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
             self.disable(chain);
             return false;
         };
+        // A HUD-less colour is the frame shown, at its size.
+        let hudless = hudless.filter(|h| {
+            let d = velocity::hudless_description(h);
+            [d[2], d[3]] == display
+        });
         let pose = if ml_enabled() {
             if self.missing_camera_warning.observe(input.pose.is_some()) {
                 tracing::warn!(
@@ -702,7 +716,7 @@ impl Presentation {
             self.renew(chain, device, key);
         }
         let Some(g) = &self.generator else { return false };
-        let code = g.context.configure(&mut self.config(chain, true, display));
+        let code = g.context.configure(&mut self.config(chain, true, display, hudless.as_deref()));
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: configure failed");
             self.disable(chain);
@@ -712,6 +726,11 @@ impl Presentation {
         let mut barriers = Vec::new();
         let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
         let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
+        if let Some(hudless) = &hudless {
+            // The Present reads it, after this list.
+            read(list, hudless, velocity::hudless_description(hudless), &mut barriers);
+            list.keep(&hudless.texture);
+        }
         if !barriers.is_empty() {
             // SAFETY: an open list and textures the inputs hold.
             unsafe { list.list.ResourceBarrier(&barriers) };
@@ -750,7 +769,7 @@ impl Presentation {
         if self.next_id == 1 {
             let screen = display;
             let from = if velocity_pass { "the velocity pass's" } else { "the upscale's" };
-            tracing::info!(frame, render = ?input.frame.render, ?screen, camera_pose = ml_enabled(), "FidelityFX frame generation: first frame's depth and motion given to it, {from}");
+            tracing::info!(frame, render = ?input.frame.render, ?screen, camera_pose = ml_enabled(), hudless = hudless.is_some(), "FidelityFX frame generation: first frame's depth and motion given to it, {from}");
         }
         true
     }

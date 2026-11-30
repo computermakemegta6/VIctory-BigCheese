@@ -4200,6 +4200,16 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if vertices == 3
+            && instances == 1
+            && self.targets.len() == 1
+            && crate::framegen::velocity::hudless_wanted()
+            && self.pipeline_is(crate::framegen::velocity::HUD_DRAW)
+        {
+            // The frame as it is before the title lays its HUD on it, for
+            // frame generation (the draw moves the target back).
+            crate::framegen::velocity::copy_hudless(list, self.targets[0] as This);
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
