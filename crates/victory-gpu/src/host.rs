@@ -589,14 +589,33 @@ pub(crate) fn ram_sample() -> Option<(u64, u64, u64, u64, u64, u64)> {
     ))
 }
 
-/// A floor under the process's working set (`VICTORY_WORKING_SET_MB=<n>`,
-/// n of 1024 or more; off without it): Windows keeps at least that much of
-/// our pages in the PC's memory, and when it runs short takes other
-/// programs' first. With the PC's memory full the title's pages were taken
-/// from it while it ran (the working set fell from 4.7 GB to 2-3 GB), and
-/// the copies that read them again took up to a second a frame (spin test
-/// base2, 30 Nov 2026). Set once; a size Windows refuses is tried 512 MB
-/// smaller, down to 1 GB.
+/// The floor [`hold_working_set`] asks for, in MB, from
+/// `VICTORY_WORKING_SET_MB` (`value`) and the PC's memory in MB (`total`,
+/// `None` if Windows did not say): unset or empty, [`WORKING_SET_FLOOR_MB`]
+/// but at most two fifths of the PC's memory; a number, that many MB; none
+/// under 1024 MB (so `0` turns it off), nor for anything else.
+fn working_set_floor_mb(value: Option<&str>, total: Option<u64>) -> Option<u64> {
+    let asked = match value.map(str::trim) {
+        None | Some("") => total.map_or(WORKING_SET_FLOOR_MB, |mb| WORKING_SET_FLOOR_MB.min(mb * 2 / 5)),
+        Some(v) => v.parse().ok()?,
+    };
+    (asked >= 1024).then_some(asked)
+}
+
+/// The working-set floor when `VICTORY_WORKING_SET_MB` is not set. Spin
+/// tests of 30 Nov 2026 on a 16 GB PC, the same build with and without it:
+/// 15.1 and 13.9 fps turning against 13.0 and 12.0, frames over a second 2
+/// and 2 against 5 and 9 (round 4); five of six such pairs went its way.
+const WORKING_SET_FLOOR_MB: u64 = 6144;
+
+/// A floor under the process's working set ([`working_set_floor_mb`]: 6 GB
+/// unless `VICTORY_WORKING_SET_MB=<n>` says otherwise, `0` none): Windows
+/// keeps at least that much of our pages in the PC's memory, and when it
+/// runs short takes other programs' first. With the PC's memory full the
+/// title's pages were taken from it while it ran (the working set fell from
+/// 4.7 GB to 2-3 GB), and the copies that read them again took up to a
+/// second a frame (spin test base2, 30 Nov 2026). Set once; a size Windows
+/// refuses is tried 512 MB smaller, down to 1 GB.
 #[cfg(windows)]
 fn hold_working_set() {
     use windows_sys::Win32::System::Memory::{
@@ -605,14 +624,13 @@ fn hold_working_set() {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let Some(asked) = std::env::var("VICTORY_WORKING_SET_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&mb| mb >= 1024)
-        else {
+        let value = std::env::var("VICTORY_WORKING_SET_MB").ok();
+        let total = ram_sample().map(|sample| sample.4 >> 20);
+        let Some(asked) = working_set_floor_mb(value.as_deref(), total) else {
+            tracing::info!(value = value.as_deref().unwrap_or(""), "no working set floor (VICTORY_WORKING_SET_MB)");
             return;
         };
-        let mut mb = asked;
+        let mut mb = asked as usize;
         while mb >= 1024 {
             let least = mb << 20;
             // SAFETY: our own process; the most (twice the least) is only a
@@ -626,7 +644,11 @@ fn hold_working_set() {
                 )
             } != 0;
             if held {
-                tracing::info!(asked, held = mb, "the PC keeps this many MB of ours in its memory at least (VICTORY_WORKING_SET_MB)");
+                tracing::info!(
+                    asked,
+                    held = mb,
+                    "the PC keeps this many MB of ours in its memory at least (VICTORY_WORKING_SET_MB: 6144 unless set, 0 none)"
+                );
                 return;
             }
             mb -= 512;
@@ -1388,6 +1410,24 @@ mod tests {
         assert_eq!(super::list_number("victory host list 7 x"), None);
         assert_eq!(super::list_number("another list 7"), None);
         assert_eq!(super::list_number(""), None);
+    }
+
+    /// The working-set floor: 6 GB unless set, at most two fifths of the
+    /// PC's memory by default; what is set is kept, `0` and other values
+    /// under 1 GB turn it off, and so does anything not a number.
+    #[test]
+    fn the_working_set_floor_is_six_gb_unless_set() {
+        use super::working_set_floor_mb as floor;
+        assert_eq!(floor(None, Some(15_871)), Some(6144));
+        assert_eq!(floor(Some(""), Some(15_871)), Some(6144));
+        assert_eq!(floor(None, Some(32_768)), Some(6144));
+        assert_eq!(floor(None, None), Some(6144));
+        assert_eq!(floor(None, Some(8192)), Some(3276));
+        assert_eq!(floor(None, Some(2048)), None);
+        assert_eq!(floor(Some(" 8192 "), Some(15_871)), Some(8192));
+        assert_eq!(floor(Some("0"), Some(15_871)), None);
+        assert_eq!(floor(Some("512"), Some(15_871)), None);
+        assert_eq!(floor(Some("off"), Some(15_871)), None);
     }
 
     /// What is there of a range some of whose pages are not: those bytes,
