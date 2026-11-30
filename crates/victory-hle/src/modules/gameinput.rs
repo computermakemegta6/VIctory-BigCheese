@@ -361,6 +361,78 @@ fn merged(a: PadState, b: PadState) -> PadState {
     }
 }
 
+/// (VIctory-BigCheese) A pad held from a file, for tests run with no one at
+/// the keys (`VICTORY_PAD_FILE=<file>`). The file says what is held now, in
+/// words: buttons as `VICTORY_KEYBINDS` names them (`A`, `MENU`, `DUP`,
+/// `LT`...) and sticks as `LX=`, `LY=`, `RX=`, `RY=` with a value from -1 to
+/// 1 (right and up positive). It is looked at every 50 ms and read again
+/// when it changed; missing or empty, nothing is held. The title sees it on
+/// the keyboard's pad, so it needs no focus.
+#[cfg(any(windows, test))]
+fn file_pad_words(text: &str) -> PadState {
+    let mut pad = PadState::default();
+    for word in text.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()) {
+        if let Some((axis, value)) = word.split_once('=') {
+            let Ok(value) = value.parse::<f32>() else { continue };
+            let value = value.clamp(-1.0, 1.0);
+            match axis.to_ascii_uppercase().as_str() {
+                "LX" => pad.left_x = value,
+                "LY" => pad.left_y = value,
+                "RX" => pad.right_x = value,
+                "RY" => pad.right_y = value,
+                _ => {}
+            }
+            continue;
+        }
+        match bind_named(word) {
+            Some(Bind::Button(bit)) => pad.buttons |= bit,
+            Some(Bind::LeftTrigger) => pad.left_trigger = 1.0,
+            Some(Bind::RightTrigger) => pad.right_trigger = 1.0,
+            Some(Bind::Nothing) | None => {}
+        }
+    }
+    pad
+}
+
+#[cfg(windows)]
+fn file_pad() -> PadState {
+    struct Looked {
+        at: Option<Instant>,
+        stamp: Option<(std::time::SystemTime, u64)>,
+        pad: PadState,
+    }
+    static PATH: LazyLock<Option<std::path::PathBuf>> =
+        LazyLock::new(|| std::env::var_os("VICTORY_PAD_FILE").map(Into::into));
+    static LOOKED: Mutex<Looked> = Mutex::new(Looked { at: None, stamp: None, pad: PadState {
+        buttons: 0,
+        left_trigger: 0.0,
+        right_trigger: 0.0,
+        left_x: 0.0,
+        left_y: 0.0,
+        right_x: 0.0,
+        right_y: 0.0,
+    } });
+    let Some(path) = PATH.as_ref() else { return PadState::default() };
+    let mut looked = lock(&LOOKED);
+    if looked.at.is_none_or(|at| at.elapsed() >= Duration::from_millis(50)) {
+        looked.at = Some(Instant::now());
+        let stamp = std::fs::metadata(path)
+            .ok()
+            .map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()));
+        if stamp != looked.stamp {
+            looked.stamp = stamp;
+            looked.pad = std::fs::read_to_string(path).map_or_else(|_| PadState::default(), |t| file_pad_words(&t));
+            tracing::info!(pad = ?looked.pad, "VICTORY_PAD_FILE: held now");
+        }
+    }
+    looked.pad
+}
+
+#[cfg(not(windows))]
+fn file_pad() -> PadState {
+    PadState::default()
+}
+
 /// Whether the title sees one pad that is always there, fed by the keyboard
 /// and by every host pad (on by default; `VICTORY_ONE_PAD=0` shows each host
 /// pad as a device of its own, and the stand-in only while there is none).
@@ -653,7 +725,7 @@ impl Hub {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
-            let desktop = source.desktop_pad(&keys);
+            let desktop = merged(source.desktop_pad(&keys), file_pad());
             (pads, keys, desktop)
         };
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys, desktop);
@@ -1674,6 +1746,15 @@ mod tests {
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
+
+    #[test]
+    fn a_pad_file_holds_its_words() {
+        let pad = file_pad_words("A dup, RX=1 ly=-0.5\nLT bogus lx=7 ry=x");
+        assert_eq!(pad.buttons, A | UP);
+        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.0));
+        assert_eq!((pad.left_x, pad.left_y, pad.right_x, pad.right_y), (1.0, -0.5, 1.0, 0.0));
+        assert_eq!(file_pad_words(""), PadState::default());
+    }
 
     #[test]
     fn keys_steer_the_stand_in_gradually() {
