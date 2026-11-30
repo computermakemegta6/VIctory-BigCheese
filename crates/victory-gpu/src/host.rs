@@ -9960,9 +9960,11 @@ struct FrameCsv<W: std::io::Write> {
     prev: [u64; 11],
     /// Last 1 s memory sample in MiB: `[vram_local, vram_budget, vram_shared, commit]`.
     mem: [u64; 4],
+    /// Frames frame generation had made at the last row.
+    generated: u64,
 }
 
-const FRAME_CSV_HEADER: &str = "frame,elapsed_s,frame_ms,prepare_ms,copies_ms,copies_mb,textures_ms,gpu_ms,copyback_ms,draws,dropped_pso,indirect_in_place,indirect_alone,indirect_batched,vram_local_mb,vram_budget_mb,vram_shared_mb,commit_mb,make_resident_wait_us";
+const FRAME_CSV_HEADER: &str = "frame,elapsed_s,frame_ms,prepare_ms,copies_ms,copies_mb,textures_ms,gpu_ms,copyback_ms,draws,dropped_pso,indirect_in_place,indirect_alone,indirect_batched,vram_local_mb,vram_budget_mb,vram_shared_mb,commit_mb,make_resident_wait_us,generated";
 
 impl<W: std::io::Write> FrameCsv<W> {
     fn from_writer(writer: W) -> std::io::Result<Self> {
@@ -9992,6 +9994,7 @@ impl<W: std::io::Write> FrameCsv<W> {
             frame: 0,
             prev,
             mem: [0; 4],
+            generated: crate::framegen::hud_status().1,
         })
     }
 
@@ -10027,9 +10030,14 @@ impl<W: std::io::Write> FrameCsv<W> {
             self.prev[i] = cur[i];
         }
         let inpl_batched = d[8].saturating_sub(d[9]);
+        // Frames frame generation made since the last row (shown between
+        // this frame and the one before it), last so that the columns
+        // before keep their places.
+        let generated = crate::framegen::hud_status().1;
+        let made = generated.saturating_sub(std::mem::replace(&mut self.generated, generated));
         let _ = writeln!(
             self.out,
-            "{},{:.3},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{},{},{},{},{},{},{},{}",
+            "{},{:.3},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{},{},{},{},{},{},{},{},{}",
             self.frame,
             elapsed_s,
             frame_ms,
@@ -10049,6 +10057,7 @@ impl<W: std::io::Write> FrameCsv<W> {
             self.mem[2],
             self.mem[3],
             d[10],
+            made,
         );
         if self.frame.is_multiple_of(60) || now.duration_since(self.last_flush) >= std::time::Duration::from_secs(1) {
             let _ = self.out.flush();
@@ -10126,10 +10135,12 @@ impl Meter {
     /// tests fgx4 and ws6g, 30 Nov 2026), and the frames come from its
     /// velocity pass (`framegen::velocity`). A frame with neither (menus,
     /// loading) gives it nothing to make frames from: the title says so, and
-    /// the log once after a minute of it.
-    fn frame_generation_note(&mut self) -> &'static str {
+    /// the log once after a minute of it. While it makes frames the log has
+    /// the frame rate shown with them: `fps` drawn by the game in the last
+    /// `seconds`, and those it made.
+    fn frame_generation_note(&mut self, fps: f64, seconds: f64) -> &'static str {
         let (_, generated) = crate::framegen::hud_status();
-        let made = generated > self.generated;
+        let made = generated.saturating_sub(self.generated);
         self.generated = generated;
         match (crate::framegen::enabled(), crate::framegen::paused()) {
             (false, _) => "",
@@ -10137,8 +10148,10 @@ impl Meter {
                 self.fg_idle = 0;
                 " | FG off (F7 = on)"
             }
-            (true, false) if made => {
+            (true, false) if made > 0 => {
                 self.fg_idle = 0;
+                let made = made as f64 / seconds;
+                tracing::info!("FidelityFX frame generation: {fps:.1} fps drawn + {made:.1} made = {:.1} shown", fps + made);
                 " | FG on (F7 = off)"
             }
             (true, false) => {
@@ -10549,7 +10562,7 @@ impl Meter {
                     }
                 }
         });
-        let fg = self.frame_generation_note();
+        let fg = self.frame_generation_note(fps, elapsed.as_secs_f64());
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];
@@ -10636,7 +10649,7 @@ mod present_status_tests {
         assert_eq!(lines.len(), 2);
         let hcols = lines[0].split(',').count();
         let rcols = lines[1].split(',').count();
-        assert_eq!(hcols, 19);
+        assert_eq!(hcols, 20);
         assert_eq!(rcols, hcols);
     }
 }

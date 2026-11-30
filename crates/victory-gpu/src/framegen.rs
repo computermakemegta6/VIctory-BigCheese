@@ -366,6 +366,20 @@ pub(crate) fn ahead() -> bool {
     })
 }
 
+/// `VICTORY_FRAMEGEN_ONLY_GENERATED=1`: only the generated frames are shown,
+/// the real ones left out, to look at what frame generation makes (its
+/// smearing shows on what a capture of the window catches).
+fn only_generated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FRAMEGEN_ONLY_GENERATED").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FidelityFX frame generation: only its frames are shown (VICTORY_FRAMEGEN_ONLY_GENERATED=1)");
+        }
+        on
+    })
+}
+
 /// What frame generation needs of an upscaled frame (see
 /// `external::FrameInputs`), with the host copies of its depth and motion
 /// vectors, which it holds.
@@ -651,7 +665,7 @@ impl Presentation {
                 state: FFX_COMPUTE_READ,
             }),
             flags: 0,
-            only_generated: false,
+            only_generated: armed && only_generated(),
             rect: [0, 0, display[0] as i32, display[1] as i32],
             id: self.next_id,
         }
