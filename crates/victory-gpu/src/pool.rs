@@ -865,7 +865,9 @@ mod tests {
         for p in taken.drain(1..).chain([p, q]) {
             pool.give(p, g(20));
         }
-        pool.rested(t(20 + REST));
+        // (The limit given: `rested` keeps as many as `SPARES`, which the
+        // sweep sets from the card's room, `room`.)
+        pool.reclaim(t(20 + REST), SPARE, false);
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
         assert!(pool.take(BLOCK, 65536, t(30), make).is_none());
