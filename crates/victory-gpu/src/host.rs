@@ -10120,12 +10120,13 @@ impl Meter {
     }
 
     /// Frame generation for the window title, once a second. It makes frames
-    /// from the game's FidelityFX upscales (their depth and motion), so where
-    /// the game upscales without FidelityFX it makes none whether it is FSR
-    /// 4's or 3's: on the Xbox Series X profile the game draws at 2560x1440
-    /// and never asks for an upscale, on Series S it upscales 1280x720 to
-    /// 1920x1080 (spin tests fgx4 and ws6g, 30 Nov 2026). The title says so,
-    /// and the log once after a minute of it.
+    /// from the game's FidelityFX upscales (their depth and motion): on
+    /// Series S the game upscales 1280x720 to 1920x1080. On the Xbox Series
+    /// X profile it draws at 2560x1440 and never asks for an upscale (spin
+    /// tests fgx4 and ws6g, 30 Nov 2026), and the frames come from its
+    /// velocity pass (`framegen::velocity`). A frame with neither (menus,
+    /// loading) gives it nothing to make frames from: the title says so, and
+    /// the log once after a minute of it.
     fn frame_generation_note(&mut self) -> &'static str {
         let (_, generated) = crate::framegen::hud_status();
         let made = generated > self.generated;
@@ -10143,11 +10144,21 @@ impl Meter {
             (true, false) => {
                 self.fg_idle += 1;
                 if self.fg_idle == 60 {
-                    tracing::warn!(
-                        "FidelityFX frame generation is on, but the game has given it no FidelityFX upscale for a minute: it makes frames from those, so it makes none (the Xbox Series X profile draws without one; Series S has them)"
-                    );
+                    if crate::framegen::velocity::wanted() {
+                        tracing::warn!(
+                            "FidelityFX frame generation is on, but for a minute the game has drawn no frame of the world it knows (its velocity pass, shaders 4adcfeaa24ae6450 and 9ab96b7a002d6ac8, with inverted depth): it makes frames from those, so it makes none"
+                        );
+                    } else {
+                        tracing::warn!(
+                            "FidelityFX frame generation is on, but the game has given it no FidelityFX upscale for a minute: it makes frames from those, so it makes none"
+                        );
+                    }
                 }
-                " | FG on, idle: no FSR upscale from the game (F7 = off)"
+                if crate::framegen::velocity::wanted() {
+                    " | FG on, idle: no world drawn (F7 = off)"
+                } else {
+                    " | FG on, idle: no FSR upscale from the game (F7 = off)"
+                }
             }
         }
     }

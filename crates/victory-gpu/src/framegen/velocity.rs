@@ -1,0 +1,293 @@
+//! Frame generation's inputs where the title asks for no upscale. On the
+//! Xbox Series X profile it draws the world at 2560x1440 and lays it on its
+//! 3840x2160 frame itself, so no FidelityFX upscale brings depth and motion
+//! (`external::frame_generation_inputs`). Its velocity pass has them, as on
+//! Series S, where that pass's targets are the very depth and motion its
+//! upscale is given (probe runs px1 and ps1, 30 Nov 2026):
+//!
+//! - the motion vectors: the pass's target, R16G16 float at the render
+//!   size, in render pixels (the Series S upscale scales them by 1, 1);
+//! - the depth: the pass's depth target, inverted, 32-bit float;
+//! - its constants: the view rotation, the projection with the frame's
+//!   jitter and its depth mapping, the inverse rotation and the position
+//!   (as `camera` reads them). The Series S upscale's jitter is
+//!   (-P20 * width / 2, P21 * height / 2) of that projection, and its near
+//!   and far planes and field of view are the projection's (far first, as
+//!   with inverted depth).
+//!
+//! The pass's targets are read at the present, as an upscale's are: the
+//! title writes its motion and depth once more later in the frame
+//! (`e2d6ef45c2cec159`), and what is there at the present is what its TAA,
+//! and on Series S its upscale, reads.
+//!
+//! On Series S none of this runs: the title makes an upscaler at boot,
+//! before it draws its world (`external::upscaler_made`), and its upscales
+//! stay frame generation's inputs. Nor does it while frame generation is
+//! paused.
+
+use std::sync::{Mutex, Once};
+use std::time::Instant;
+
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R16G16_FLOAT,
+    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_R32_TYPELESS,
+    DXGI_FORMAT_R32G8X24_TYPELESS,
+};
+
+use super::{Inputs, camera};
+use crate::external::FrameInputs;
+use crate::host::HostList;
+use crate::object::This;
+use crate::resource::HostTexture;
+
+/// The title's velocity pass (1.0.2.1), by both its shaders.
+pub(crate) const VELOCITY_PASS: [&str; 2] = ["4adcfeaa24ae6450", "9ab96b7a002d6ac8"];
+
+/// The velocity pass's constants.
+const BUFFER_SIZE: u32 = 480;
+/// FidelityFX's creation flags for inverted and infinite depth.
+const DEPTH_INVERTED: u32 = 1 << 3;
+const DEPTH_INFINITE: u32 = 1 << 4;
+/// FidelityFX's 2D texture, its formats and usages, as the title describes
+/// these textures to its Series S upscale.
+const TEXTURE_2D: u32 = 2;
+const FFX_R16G16_FLOAT: u32 = 18;
+const FFX_R32_FLOAT: u32 = 28;
+const USAGE_READ_ONLY: u32 = 0;
+const USAGE_UAV: u32 = 2;
+/// The host formats a 32-bit depth texture's copy can have.
+const DEPTH_FORMATS: [DXGI_FORMAT; 6] = [
+    DXGI_FORMAT_R32G8X24_TYPELESS,
+    DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+    DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+    DXGI_FORMAT_R32_TYPELESS,
+    DXGI_FORMAT_D32_FLOAT,
+    DXGI_FORMAT_R32_FLOAT,
+];
+
+/// What the velocity pass's projection says of its frame, in FidelityFX's
+/// terms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Projection {
+    render: [u32; 2],
+    /// The jitter in render pixels.
+    jitter: [f32; 2],
+    /// Far, near, vertical field of view, metres per unit (0: FidelityFX's
+    /// own): the order the title gives them its upscale in.
+    camera: [f32; 4],
+    flags: u32,
+}
+
+impl Projection {
+    /// From the projection at words 16 to 31 (row vectors: P20 and P21 the
+    /// jitter in clip space, P22 and P32 the depth mapping, P23 -1) and the
+    /// pass's viewport. Inverted depth only, as the title draws.
+    fn decode(words: &[f32; 52], viewport: [f32; 2]) -> Option<Self> {
+        let p = |row: usize, column: usize| words[16 + row * 4 + column];
+        if !words[16..32].iter().all(|x| x.is_finite())
+            || !viewport.iter().all(|&x| (1.0..=16384.0).contains(&x) && x.fract() == 0.0)
+            || p(0, 0) <= 0.0
+            || p(1, 1) <= 0.0
+            || p(2, 3) != -1.0
+            || p(3, 3) != 0.0
+            || p(3, 2) <= 0.0
+            || !(0.0..1.0).contains(&p(2, 2))
+        {
+            return None;
+        }
+        let [width, height] = viewport;
+        // Clip z is z * P22 + P32 over -z: 1 at the near plane, 0 at the
+        // far one (none when P22 is 0).
+        let near = p(3, 2) / (1.0 + p(2, 2));
+        let (far, flags) = if p(2, 2) > 0.0 {
+            (p(3, 2) / p(2, 2), DEPTH_INVERTED)
+        } else {
+            (f32::MAX, DEPTH_INVERTED | DEPTH_INFINITE)
+        };
+        Some(Self {
+            render: [width as u32, height as u32],
+            jitter: [-p(2, 0) * width * 0.5, p(2, 1) * height * 0.5],
+            camera: [far, near, 2.0 * (1.0 / p(1, 1)).atan(), 0.0],
+            flags,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Motion,
+    Depth,
+}
+
+/// The FidelityFX description of `copy` as frame generation reads it, as
+/// the title describes the same textures to its Series S upscale: none for
+/// another format, or one smaller than `render`.
+fn describe(copy: &HostTexture, kind: Kind, render: [u32; 2]) -> Option<[u32; 8]> {
+    // SAFETY: a live texture.
+    let desc = unsafe { copy.texture.GetDesc() };
+    let (width, height) = (u32::try_from(desc.Width).ok()?, desc.Height);
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || width < render[0] || height < render[1] {
+        return None;
+    }
+    let (format, usage) = match kind {
+        Kind::Motion if desc.Format == DXGI_FORMAT_R16G16_FLOAT => (FFX_R16G16_FLOAT, USAGE_UAV),
+        Kind::Depth if DEPTH_FORMATS.contains(&desc.Format) => (FFX_R32_FLOAT, USAGE_READ_ONLY),
+        _ => return None,
+    };
+    Some([TEXTURE_2D, format, width, height, 1, 1, 0, usage])
+}
+
+/// Whether frame generation takes the title's velocity pass: it is on, and
+/// the title made no upscaler.
+pub(crate) fn wanted() -> bool {
+    super::enabled() && !crate::external::title_made_an_upscaler()
+}
+
+/// Whether the title's velocity pass is read now: [`wanted`], and frame
+/// generation not paused (F7; the launchers start it paused).
+pub(crate) fn active() -> bool {
+    wanted() && !super::paused()
+}
+
+/// What the last submitted velocity pass gives the next present.
+static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
+
+fn warn_once(once: &Once, why: impl FnOnce() -> String) {
+    once.call_once(|| tracing::warn!("FidelityFX frame generation: {}; no frames from the velocity pass", why()));
+}
+
+/// At the velocity pass recorded into `list`: its constants (`size` bytes
+/// at `address`), its viewport, its motion target and its depth target
+/// feed frame generation at the next present, once the list is submitted.
+pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2], motion: This, depth: This) {
+    static SIZE: Once = Once::new();
+    static PROJECTION: Once = Once::new();
+    static FORMATS: Once = Once::new();
+    if size != BUFFER_SIZE {
+        warn_once(&SIZE, || format!("the velocity pass's constants are {size} bytes, not {BUFFER_SIZE}"));
+        return;
+    }
+    let mut bytes = [0; 52 * 4];
+    if !crate::host::read_into(address as *const u8, &mut bytes) {
+        return;
+    }
+    let chunks = bytes.as_chunks::<4>().0;
+    let words: [f32; 52] = std::array::from_fn(|i| f32::from_le_bytes(chunks[i]));
+    let Some(projection) = Projection::decode(&words, viewport) else {
+        warn_once(&PROJECTION, || format!("the velocity pass's projection {:?} at {viewport:?} is not the inverted-depth one known", &words[16..32]));
+        return;
+    };
+    let (Some(motion), Some(depth)) = (crate::resource::host_copy(motion), crate::resource::host_copy(depth)) else {
+        return;
+    };
+    let (Some(motion_desc), Some(depth_desc)) = (
+        describe(&motion, Kind::Motion, projection.render),
+        describe(&depth, Kind::Depth, projection.render),
+    ) else {
+        warn_once(&FORMATS, || {
+            // SAFETY: live textures.
+            let (m, d) = unsafe { (motion.texture.GetDesc(), depth.texture.GetDesc()) };
+            format!(
+                "the velocity pass's motion target ({}x{} format {}) or depth ({}x{} format {}) is not R16G16 float and 32-bit depth of at least {:?}",
+                m.Width, m.Height, m.Format.0, d.Width, d.Height, d.Format.0, projection.render
+            )
+        });
+        return;
+    };
+    let inputs = Inputs {
+        depth,
+        motion,
+        frame: FrameInputs {
+            render: projection.render,
+            jitter: projection.jitter,
+            motion_scale: [1.0, 1.0],
+            frame_time_ms: 0.0,
+            reset: false,
+            camera: projection.camera,
+            flags: projection.flags,
+            depth_desc,
+            motion_desc,
+        },
+        pose: camera::pose(&words, viewport),
+    };
+    list.defer_host(move || {
+        *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(inputs.clone());
+    });
+}
+
+/// At a present: the last submitted velocity pass's inputs (taken), with
+/// the time since the last present that had them as the frame's.
+pub(crate) fn take() -> Option<Inputs> {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut inputs = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let now = Instant::now();
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
+    inputs.frame.frame_time_ms = last.map_or(1000.0 / 30.0, |at| (now - at).as_secs_f32() * 1000.0);
+    Some(inputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The constants of the Series X velocity pass of frame 1909 of probe
+    /// run px1 (words 16 to 31: its projection).
+    fn series_x() -> [f32; 52] {
+        let mut words = [0.0; 52];
+        words[16..32].copy_from_slice(&[
+            1.6406251, 0.0, 0.0, 0.0,
+            0.0, 2.916667, 0.0, 0.0,
+            -0.0003830038, -0.0001940007, 0.000015000226, -1.0,
+            0.0, 0.0, 0.15000226, 0.0,
+        ]);
+        words
+    }
+
+    #[test]
+    fn reads_the_series_s_upscale_constants_off_the_projection() {
+        // Probe run ps1, frame 1995: the velocity pass's P20, P21 and P11 at
+        // 1280x720, and the jitter, planes and field of view its upscale got.
+        let mut words = series_x();
+        words[24] = 0.00041348898;
+        words[25] = 0.00080688664;
+        let p = Projection::decode(&words, [1280.0, 720.0]).unwrap();
+        assert_eq!(p.render, [1280, 720]);
+        assert!((p.jitter[0] - -0.26463294).abs() < 1e-5 && (p.jitter[1] - 0.29047918).abs() < 1e-5, "{:?}", p.jitter);
+        let [far, near, fov, meters] = p.camera;
+        assert!((far - 10000.0).abs() < 0.5 && (near - 0.15).abs() < 1e-5 && (fov - 0.66059464).abs() < 1e-5, "{:?}", p.camera);
+        assert_eq!(meters, 0.0);
+        assert_eq!(p.flags, DEPTH_INVERTED);
+    }
+
+    #[test]
+    fn scales_the_jitter_with_the_series_x_render_size() {
+        let p = Projection::decode(&series_x(), [2560.0, 1440.0]).unwrap();
+        assert_eq!(p.render, [2560, 1440]);
+        assert!((p.jitter[0] - 0.49024487).abs() < 1e-5 && (p.jitter[1] - -0.1396805).abs() < 1e-5, "{:?}", p.jitter);
+    }
+
+    #[test]
+    fn takes_infinite_inverted_depth_and_refuses_the_rest() {
+        let mut words = series_x();
+        words[26] = 0.0;
+        let p = Projection::decode(&words, [2560.0, 1440.0]).unwrap();
+        assert_eq!(p.flags, DEPTH_INVERTED | DEPTH_INFINITE);
+        assert_eq!(p.camera[0], f32::MAX);
+        // Standard depth: P22 below 0 and P32 below 0.
+        let mut standard = series_x();
+        standard[26] = -1.000015;
+        standard[30] = -0.15;
+        assert!(Projection::decode(&standard, [2560.0, 1440.0]).is_none());
+        // Not a perspective projection.
+        let mut flat = series_x();
+        flat[27] = 0.0;
+        assert!(Projection::decode(&flat, [2560.0, 1440.0]).is_none());
+        // A viewport that is no render size.
+        assert!(Projection::decode(&series_x(), [0.0, 1440.0]).is_none());
+        assert!(Projection::decode(&series_x(), [2560.5, 1440.0]).is_none());
+        let mut nan = series_x();
+        nan[24] = f32::NAN;
+        assert!(Projection::decode(&nan, [2560.0, 1440.0]).is_none());
+    }
+}

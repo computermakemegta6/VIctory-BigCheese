@@ -22,6 +22,21 @@ pub(crate) fn host_fidelityfx_enabled() -> bool {
     HOST_FIDELITYFX.load(Ordering::Acquire)
 }
 
+static UPSCALER_MADE: AtomicBool = AtomicBool::new(false);
+
+/// The title made a FidelityFX upscaler on the host: from now on its
+/// upscales feed frame generation ([`frame_generation_inputs`]), never its
+/// velocity pass (`framegen::velocity`). On Series S the title makes one at
+/// boot, long before its first frame of the world.
+pub fn upscaler_made() {
+    UPSCALER_MADE.store(true, Ordering::Release);
+}
+
+/// Whether the title has made a host FidelityFX upscaler.
+pub(crate) fn title_made_an_upscaler() -> bool {
+    UPSCALER_MADE.load(Ordering::Acquire)
+}
+
 /// The host D3D12 device, created on first use; `None` without a host GPU.
 pub fn host_device() -> Option<ID3D12Device> {
     crate::host::host().map(|h| h.device.clone())

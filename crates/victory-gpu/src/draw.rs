@@ -4159,22 +4159,34 @@ impl State {
         out
     }
 
+    /// Whether the bound pipeline has both shaders of `pair`.
+    fn pipeline_is(&self, pair: [&str; 2]) -> bool {
+        crate::pipeline::host_pipeline(self.pipeline as This)
+            .is_some_and(|p| pair.iter().all(|&hash| p.stages.iter().any(|s| s.shader.hash == hash)))
+    }
+
+    /// At the title's velocity pass: its camera for FSR 4's frame
+    /// generation of upscaled frames, and where the title makes no
+    /// upscaler, everything frame generation takes from it
+    /// (`framegen::velocity`).
     fn record_framegen_camera(&self, list: &HostList) {
-        if !crate::framegen::ml_enabled() {
-            return;
-        }
-        let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let camera = crate::framegen::ml_enabled();
+        let velocity = crate::framegen::velocity::active();
         // The confirmed 1.0.2.1 velocity pass, identified by both shaders.
-        if !pipeline.stages.iter().any(|s| s.shader.hash == "4adcfeaa24ae6450")
-            || !pipeline.stages.iter().any(|s| s.shader.hash == "9ab96b7a002d6ac8")
-        {
+        if (!camera && !velocity) || !self.pipeline_is(crate::framegen::velocity::VELOCITY_PASS) {
             return;
         }
         let Some(Root::Table(table)) = self.roots_ref(false).get(1) else { return };
         let Some(handle) = table.checked_add(8 * 4) else { return };
         let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else { return };
         let Some(viewport) = self.viewports.first() else { return };
-        crate::framegen::camera::record(list, address, size, [viewport.Width, viewport.Height]);
+        let viewport = [viewport.Width, viewport.Height];
+        if camera {
+            crate::framegen::camera::record(list, address, size, viewport);
+        }
+        if velocity && let Some(&motion) = self.targets.first() && self.depth != 0 {
+            crate::framegen::velocity::record(list, address, size, viewport, motion as This, self.depth as This);
+        }
     }
 
     pub(crate) fn draw(

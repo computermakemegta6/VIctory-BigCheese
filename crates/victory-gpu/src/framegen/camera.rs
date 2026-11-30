@@ -116,6 +116,11 @@ impl Sample {
     }
 }
 
+/// The camera in the velocity pass's first 52 words, if they hold one.
+pub(crate) fn pose(words: &[f32; 52], viewport: [f32; 2]) -> Option<Pose> {
+    Sample::decode(words, viewport).map(|sample| sample.pose)
+}
+
 pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2]) {
     if size != BUFFER_SIZE {
         return;

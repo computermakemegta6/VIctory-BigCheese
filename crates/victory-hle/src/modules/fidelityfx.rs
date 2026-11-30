@@ -364,6 +364,8 @@ extern "C" fn ffxCreateContext(
         flags = format_args!("{:#x}", upscale.flags),
         "FidelityFX: upscaler context on the host"
     );
+    // Frame generation takes this title's upscales, not its velocity pass.
+    victory_gpu::external::upscaler_made();
     // SAFETY: a successful create wrote the context.
     context_flags(|f| f.insert(unsafe { *context } as usize, upscale.flags));
     OK

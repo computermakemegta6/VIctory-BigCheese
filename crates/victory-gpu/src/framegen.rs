@@ -1,16 +1,17 @@
-//! AMD FidelityFX frame generation for frames the title upscales
-//! (diagnostics, `VICTORY_FIDELITYFX_FRAMEGEN=1` beside
-//! `VICTORY_FIDELITYFX_DIR`). The title asks for no frame generation; the
-//! inputs are its upscale's: at each host upscale (`external::record`
-//! through the HLE FidelityFX module) the depth and motion vectors and the
-//! frame's constants are kept, and those of the last submitted list feed
-//! the next present. The presenter's swap chain is then AMD's frame
+//! AMD FidelityFX frame generation for the title's frames (diagnostics,
+//! `VICTORY_FIDELITYFX_FRAMEGEN=1` beside `VICTORY_FIDELITYFX_DIR`). The
+//! title asks for no frame generation; the inputs are its upscale's: at
+//! each host upscale (`external::record` through the HLE FidelityFX module)
+//! the depth and motion vectors and the frame's constants are kept, and
+//! those of the last submitted list feed the next present. Where the title
+//! makes no upscaler (the Xbox Series X profile), its velocity pass gives
+//! them ([`velocity`]). The presenter's swap chain is then AMD's frame
 //! generation proxy (`amd_fidelityfx_framegeneration_dx12.dll`), which
 //! inserts the generated frames.
 //!
 //! Mode 1 uses the analytical provider. Experimental mode 4 supplies the
 //! title's world-space camera from its velocity pass when it matches the
-//! current upscale.
+//! current upscale (or, without upscales, the velocity pass's own).
 //!
 //! shortcut: an RGBA8 swap chain only; no HUD-less colour, so the UI is
 //! interpolated with the scene.
@@ -31,6 +32,7 @@ use crate::host::HostList;
 use crate::resource::HostTexture;
 
 pub(crate) mod camera;
+pub(crate) mod velocity;
 
 const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const OK: u32 = 0;
@@ -648,9 +650,10 @@ impl Presentation {
     }
 
     /// Before presenting frame `frame` at `display` size: the generator
-    /// configured and given the last submitted upscale's depth and motion
-    /// (recorded into `list`, which runs before the present). True if
-    /// frames will be generated for this present.
+    /// configured and given the last submitted upscale's depth and motion,
+    /// or without one the velocity pass's (recorded into `list`, which runs
+    /// before the present). True if frames will be generated for this
+    /// present.
     pub(crate) fn prepare(
         &mut self,
         chain: &IDXGISwapChain3,
@@ -665,10 +668,15 @@ impl Presentation {
         poll_key();
         if paused() {
             take_inputs();
+            velocity::take();
             self.disable(chain);
             return false;
         }
-        let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
+        let (input, velocity_pass) = match take_inputs() {
+            Some(input) => (Some(input), false),
+            None => (velocity::take(), true),
+        };
+        let Some(input) = input.filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
             self.disable(chain);
             return false;
         };
@@ -741,7 +749,8 @@ impl Presentation {
         ACTIVE_MODE.store(if ml_enabled() { 4 } else { 3 }, Ordering::Relaxed);
         if self.next_id == 1 {
             let screen = display;
-            tracing::info!(frame, render = ?input.frame.render, ?screen, camera_pose = ml_enabled(), "FidelityFX frame generation: first upscaled frame's depth and motion given to it");
+            let from = if velocity_pass { "the velocity pass's" } else { "the upscale's" };
+            tracing::info!(frame, render = ?input.frame.render, ?screen, camera_pose = ml_enabled(), "FidelityFX frame generation: first frame's depth and motion given to it, {from}");
         }
         true
     }
